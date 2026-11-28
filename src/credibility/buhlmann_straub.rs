@@ -319,8 +319,12 @@ mod pos_inf_as_null {
     pub(super) fn serialize<S: Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
         if value.is_infinite() && value.is_sign_positive() {
             serializer.serialize_none()
-        } else {
+        } else if value.is_finite() {
             serializer.serialize_some(value)
+        } else {
+            Err(serde::ser::Error::custom(
+                "BuhlmannStraubResult.k must be finite or +inf",
+            ))
         }
     }
 

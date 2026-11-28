@@ -117,11 +117,12 @@ pub mod prelude {
     pub use crate::error::{PricingError, SolverOptions};
     pub use crate::experience::{
         AlaeTreatment, ExperienceClaim, IsoErpResult, IsoErpSpec, LargeDeductibleResult,
-        LargeDeductibleSpec, NcciAccidentLimitation, NcciErpResult, NcciErpSpec, RetroPlanResult,
-        RetroPlanSpec, ScheduleRatingItem, ScheduleRatingResult, TableLEngine, TableLRow,
-        TableMEngine, TableMRow, calculate_iso_experience_mod, calculate_ncci_experience_mod,
-        calculate_ncci_experience_mod_by_accident, calculate_off_balance, calculate_schedule_mod,
-        price_large_deductible, solve_balanced_retro_plan, solve_balanced_retro_plan_table_l,
+        LargeDeductibleSpec, NCCI_MOD_DECIMALS, NcciAccidentLimitation, NcciErpResult, NcciErpSpec,
+        RetroPlanResult, RetroPlanSpec, ScheduleRatingItem, ScheduleRatingResult, TableLEngine,
+        TableLRow, TableMEngine, TableMRow, calculate_iso_experience_mod,
+        calculate_ncci_experience_mod, calculate_ncci_experience_mod_by_accident,
+        calculate_off_balance, calculate_schedule_mod, price_large_deductible,
+        solve_balanced_retro_plan, solve_balanced_retro_plan_table_l,
     };
     pub use crate::layers::{
         AlaeDependenceModel, AlaeIlfResult, AlaePolicyTreatment, BlendCredibilityRule,

@@ -478,13 +478,28 @@ pub struct YltEvent {
     pub loss: f64,
 }
 
+#[derive(Deserialize)]
+struct YearLossTableRepr {
+    n_years: u32,
+    events: Vec<YltEvent>,
+}
+
 /// Validated Catastrophe Year Loss Table (YLT) supporting empirical OEP/AEP/PML,
 /// per-occurrence XL, and aggregate XL (Annual Aggregate Deductible / Annual
 /// Aggregate Limit) catastrophe treaty pricing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "YearLossTableRepr")]
 pub struct YearLossTable {
     n_years: u32,
     events: Vec<YltEvent>,
+}
+
+impl TryFrom<YearLossTableRepr> for YearLossTable {
+    type Error = PricingError;
+
+    fn try_from(repr: YearLossTableRepr) -> Result<Self, Self::Error> {
+        Self::try_new(repr.n_years, repr.events)
+    }
 }
 
 impl YearLossTable {

@@ -366,12 +366,28 @@ impl GlmResult {
     }
 }
 
+#[derive(Deserialize)]
+struct DesignMatrixRepr {
+    n_samples: usize,
+    n_features: usize,
+    data: Vec<f64>,
+}
+
 /// Validated row-major `n_samples × n_features` design matrix for GLM fitting and prediction.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "DesignMatrixRepr")]
 pub struct DesignMatrix {
     n_samples: usize,
     n_features: usize,
     data: Vec<f64>,
+}
+
+impl TryFrom<DesignMatrixRepr> for DesignMatrix {
+    type Error = PricingError;
+
+    fn try_from(repr: DesignMatrixRepr) -> Result<Self, Self::Error> {
+        Self::try_new(repr.n_samples, repr.n_features, repr.data)
+    }
 }
 
 impl DesignMatrix {

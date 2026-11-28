@@ -180,10 +180,21 @@ impl MbbefdCurve {
         // G(d) = ln(1 + u q(d)) / ln(1 + u), u = b g - 1, q(d) = (1 - b^d) / (1 - b).
         // The b = 1 (q = d) and b g = 1 (G = q) limits are continuous members.
         let q = mbbefd_q(d, beta);
+        let bg = self.b * self.g;
         let curve = if u == 0.0 {
             q
         } else {
-            (u * q).ln_1p() / u.ln_1p()
+            let ln_bg = if (STERBENZ_LOWER..=STERBENZ_UPPER).contains(&bg) {
+                u.ln_1p()
+            } else {
+                beta + self.g.ln()
+            };
+            let ln_num = if bg < STERBENZ_LOWER {
+                ((self.b * (self.g - 1.0) + (1.0 - bg) * (d * beta).exp()) / (1.0 - self.b)).ln()
+            } else {
+                (u * q).ln_1p()
+            };
+            ln_num / ln_bg
         };
         if !curve.is_finite() {
             return Err(PricingError::OutOfBounds(
@@ -216,7 +227,13 @@ impl MbbefdCurve {
         };
         // S(x) = b^x / (1 + u q(x)), algebraically identical to Bernegger (1997)
         // `(1 - b) b^x / ((g - 1) b + (1 - b g) b^x)` but free of 0/0 at b = 1.
-        let s = ((beta * x) - (u * mbbefd_q(x, beta)).ln_1p()).exp();
+        let bg = self.b * self.g;
+        let ln_denom = if bg < STERBENZ_LOWER {
+            ((self.b * (self.g - 1.0) + (1.0 - bg) * (x * beta).exp()) / (1.0 - self.b)).ln()
+        } else {
+            (u * mbbefd_q(x, beta)).ln_1p()
+        };
+        let s = ((beta * x) - ln_denom).exp();
         if !s.is_finite() {
             return Err(PricingError::OutOfBounds(
                 "MBBEFD survival calculation overflowed or became undefined",
@@ -233,7 +250,13 @@ impl MbbefdCurve {
         };
         // E[X] = 1 / G'(0) = [(b - 1) / ln b] * [ln(b g) / (b g - 1)], each factor
         // evaluated as a relative `expm1`/`ln_1p` ratio that is exactly 1 at its limit.
-        let mean = exprel(beta) * log1p_rel(u);
+        let bg = self.b * self.g;
+        let ln_bg_rel = if (STERBENZ_LOWER..=STERBENZ_UPPER).contains(&bg) {
+            log1p_rel(u)
+        } else {
+            (beta + self.g.ln()) / u
+        };
+        let mean = exprel(beta) * ln_bg_rel;
         if !mean.is_finite() {
             return Err(PricingError::OutOfBounds(
                 "MBBEFD mean loss ratio overflowed or became undefined",

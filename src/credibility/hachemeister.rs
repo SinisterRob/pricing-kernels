@@ -127,11 +127,11 @@ fn project_psd_2x2(a: f64, b: f64, d: f64) -> [f64; 4] {
     if l1 <= 0.0 {
         return [0.0, 0.0, 0.0, 0.0];
     }
-    // Reconstruct rank-1 PSD matrix l1 * v1 v1^T
-    let (vx, vy) = if b.abs() > 1e-15 {
-        let x = l1 - d;
-        let y = b;
-        let norm = x.hypot(y);
+    // Reconstruct rank-1 PSD matrix l1 * v1 v1^T without absolute thresholds so
+    // the projection is strictly scale-equivariant.
+    let (x, y) = if a >= d { (l1 - d, b) } else { (b, l1 - a) };
+    let norm = x.hypot(y);
+    let (vx, vy) = if norm > 0.0 {
         (x / norm, y / norm)
     } else if a >= d {
         (1.0, 0.0)

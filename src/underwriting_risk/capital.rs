@@ -12,13 +12,38 @@
 use crate::error::PricingError;
 use serde::{Deserialize, Serialize};
 
+#[derive(Deserialize)]
+struct ScenarioMatrixRepr {
+    line_names: Vec<String>,
+    lines: Vec<Vec<f64>>,
+    #[serde(default)]
+    n_scenarios: Option<usize>,
+}
+
 /// Named multi-line underwriting loss scenario matrix (`n_lines × n_scenarios`) for coherent
 /// risk measurement and capital allocation (Euler TVaR/RVaR/SD and Myers–Read).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "ScenarioMatrixRepr")]
 pub struct ScenarioMatrix {
     line_names: Vec<String>,
     lines: Vec<Vec<f64>>,
     n_scenarios: usize,
+}
+
+impl TryFrom<ScenarioMatrixRepr> for ScenarioMatrix {
+    type Error = PricingError;
+
+    fn try_from(repr: ScenarioMatrixRepr) -> Result<Self, Self::Error> {
+        let m = Self::try_new(repr.line_names, repr.lines)?;
+        if let Some(n) = repr.n_scenarios
+            && n != m.n_scenarios
+        {
+            return Err(PricingError::DimensionMismatch(
+                "n_scenarios does not match scenario vector length",
+            ));
+        }
+        Ok(m)
+    }
 }
 
 impl ScenarioMatrix {
