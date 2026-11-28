@@ -70,6 +70,12 @@ impl EventLossTable {
         self.entries.is_empty()
     }
 
+    /// Deterministically simulate a [`YearLossTable`] of `n_years` simulation years from this
+    /// validated Event Loss Table using a seeded `Xoshiro256**` PRNG.
+    pub fn simulate_ylt(&self, n_years: u32, seed: u64) -> Result<YearLossTable, PricingError> {
+        simulate_ylt_from_elt(&self.entries, n_years, seed)
+    }
+
     /// Analytical ELT summary (total arrival rate, AAL, aggregate annual variance and SD).
     pub fn summary(&self) -> Result<EltSummary, PricingError> {
         elt_summary(&self.entries)
