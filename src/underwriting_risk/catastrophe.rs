@@ -17,11 +17,25 @@ use crate::layers::CommercialLayer;
 use crate::special::regularized_incomplete_beta;
 use serde::{Deserialize, Serialize};
 
+#[derive(Deserialize)]
+struct EventLossTableRepr {
+    entries: Vec<EventLossEntry>,
+}
+
 /// Validated catastrophe Event Loss Table (ELT) container anchoring OEP, PML,
 /// occurrence layer pricing, and FFT aggregate exceedance probability methods.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "EventLossTableRepr")]
 pub struct EventLossTable {
     entries: Vec<EventLossEntry>,
+}
+
+impl TryFrom<EventLossTableRepr> for EventLossTable {
+    type Error = PricingError;
+
+    fn try_from(repr: EventLossTableRepr) -> Result<Self, Self::Error> {
+        Self::try_new(repr.entries)
+    }
 }
 
 impl EventLossTable {
@@ -472,7 +486,7 @@ pub fn elt_aggregate_distribution(
 pub struct YltEvent {
     /// Zero-based simulation year index (`0..n_years`).
     pub year: u32,
-    /// Catastrophe event identifier.
+    /// Catalog event identifier. Independent occurrences of that event may repeat within a year.
     pub event_id: u64,
     /// Simulated gross occurrence loss (`>= 0`).
     pub loss: f64,

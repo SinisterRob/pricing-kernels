@@ -756,3 +756,25 @@ fn distortion_price_discrete_requires_unit_mass_within_grid_tolerance() {
         Err(PricingError::InvalidParameter(_))
     ));
 }
+
+#[test]
+fn catastrophe_tables_validate_their_serialized_input() {
+    use pricing_kernels::prelude::{EventLossTable, YearLossTable};
+
+    for invalid in [
+        r#"{"n_years":0,"events":[]}"#,
+        r#"{"n_years":1,"events":[{"year":1,"event_id":42,"loss":60.0}]}"#,
+        r#"{"n_years":1,"events":[{"year":0,"event_id":42,"loss":-1.0}]}"#,
+    ] {
+        assert!(serde_json::from_str::<YearLossTable>(invalid).is_err());
+    }
+    assert!(serde_json::from_str::<EventLossTable>(r#"{"entries":[]}"#).is_err());
+
+    let valid = r#"{"n_years":1,"events":[{"year":0,"event_id":42,"loss":60.0}]}"#;
+    let ylt: YearLossTable = serde_json::from_str(valid).unwrap();
+    assert_eq!(ylt.annual_aggregate_losses(), [60.0]);
+    assert_eq!(
+        serde_json::from_str::<YearLossTable>(&serde_json::to_string(&ylt).unwrap()).unwrap(),
+        ylt
+    );
+}
