@@ -2,7 +2,7 @@
   <img src="https://raw.githubusercontent.com/SinisterRob/pricing-kernels/main/assets/banner.png" alt="pricing-kernels — Actuarial ratemaking in Rust" width="100%" />
 </p>
 
-# pricing-kernels: actuarial ratemaking and underwriting risk in Rust
+# pricing-kernels — Actuarial Ratemaking in Rust
 
 ## Purpose
 
@@ -12,11 +12,11 @@ Every method is implemented from peer-reviewed actuarial literature ([`docs/SOUR
 
 `pricing-kernels` is part of the standalone actuarial kernel family alongside [`reserving-kernels`](https://github.com/SinisterRob/reserving-kernels), [`reinsurance-kernels`](https://github.com/SinisterRob/reinsurance-kernels), and [`esg-kernels`](https://github.com/SinisterRob/esg-kernels), composed by [`lossflow`](https://github.com/SinisterRob/lossflow).
 
-## API stability
+## API Stability
 
 `pricing-kernels` is at `v0.4.x`. Core rating, credibility, experience-rating, layer-pricing, and underwriting-risk APIs are tested against literature benchmarks; minor pre-1.0 releases may refine signatures.
 
-## Documentation and where to get it
+## Documentation & Repository
 
 - API documentation: <https://docs.rs/pricing-kernels>
 - Source repository: <https://github.com/SinisterRob/pricing-kernels>
@@ -37,9 +37,9 @@ Or add it to `Cargo.toml`:
 pricing-kernels = "0.4"
 ```
 
-## Getting started
+## Getting Started
 
-### Classification minimum bias (Bailey & Simon 1960)
+### Classification Minimum Bias (Bailey & Simon 1960)
 
 ```rust
 use pricing_kernels::prelude::*;
@@ -56,7 +56,7 @@ fn main() -> Result<(), PricingError> {
 }
 ```
 
-### Workers' compensation experience rating (NCCI ERP)
+### Workers' Compensation Experience Rating (NCCI ERP)
 
 ```rust
 use pricing_kernels::prelude::*;
@@ -83,7 +83,7 @@ fn main() -> Result<(), PricingError> {
 }
 ```
 
-### Severity layering and Increased Limits Factors (ILFs)
+### Severity Layering & Increased Limits Factors (ILFs)
 
 ```rust
 use pricing_kernels::prelude::*;
@@ -101,7 +101,7 @@ fn main() -> Result<(), PricingError> {
 }
 ```
 
-### Retrospective rating plan solver
+### Retrospective Rating Plan Solver
 
 ```rust
 use pricing_kernels::prelude::*;
@@ -172,7 +172,7 @@ Single-threaded `--release` Criterion medians on an Intel Core i9-14900K (`rustc
 
 </details>
 
-## Running the tests
+## Running the Tests
 
 ```bash
 cargo test --all-targets --all-features
@@ -180,7 +180,7 @@ cargo test --doc --all-features
 cargo build --release --target wasm32-unknown-unknown --features wasm
 ```
 
-## Actuarial standards
+## Actuarial Standards
 
 `pricing-kernels` is provided "as-is" under the MIT or Apache-2.0 license and does not constitute an actuarial opinion, rate filing, or regulatory advice. Under ASOP 23, ASOP 25, ASOP 53, and ASOP 56, the practitioner remains solely responsible for data validation, assumption selection, jurisdictional compliance, and independent verification of all outputs.
 
