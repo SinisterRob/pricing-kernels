@@ -7,7 +7,7 @@ use pricing_kernels::underwriting_risk::{
     AggregateLossDistribution, EmpiricalPmlConvention, EventLossEntry, FrequencyDistribution,
     YearLossTable, YltEvent, convolve_independent_aggregates, elt_aggregate_distribution,
     elt_occurrence_layer_expected_loss, elt_summary, fft_aggregate_loss, kreps_marginal_risk_load,
-    panjer_recursion, sample_var, simulate_ylt_from_elt,
+    panjer_recursion, sample_var, sample_var_index, simulate_ylt_from_elt,
 };
 
 const SEED: u64 = 42069;
@@ -310,11 +310,57 @@ fn sample_var_is_integer_safe() {
     }
     let big: Vec<f64> = (1..=1000).map(f64::from).collect();
     for k in 1..1000 {
-        let alpha = f64::from(k) * 0.001;
+        let alpha = f64::from(k) / 1000.0;
         assert_eq!(sample_var(&big, alpha).expect("var"), f64::from(k));
     }
     // Genuinely fractional ranks still round up: ceil(0.285 * 100) = 29.
     assert_eq!(sample_var(&samples, 0.285).expect("var"), 29.0);
+}
+
+#[test]
+fn sample_var_and_index_distinguish_empirical_cdf_boundary_neighbors() {
+    // Issue #3 repros: n = 100 at 0.28 -> 27.0; n = 5_000 at 0.07 -> 349.0;
+    // plus n = 20_000 at 0.56 -> 11_199.0 for parity with reserving-kernels.
+    for (size, rank, literal_alpha) in [
+        (100_u32, 28_u32, 0.28),
+        (5_000_u32, 350_u32, 0.07),
+        (20_000_u32, 11_200_u32, 0.56),
+    ] {
+        let draws: Vec<f64> = (0..size).map(f64::from).rev().collect();
+        let boundary = f64::from(rank) / f64::from(size);
+        assert_eq!(boundary, literal_alpha);
+
+        assert_eq!(
+            sample_var(&draws, boundary.next_down()),
+            Ok(f64::from(rank - 1))
+        );
+        assert_eq!(sample_var(&draws, boundary), Ok(f64::from(rank - 1)));
+        assert_eq!(sample_var(&draws, boundary.next_up()), Ok(f64::from(rank)));
+
+        assert_eq!(
+            sample_var_index(draws.len(), boundary.next_down()),
+            Ok((rank - 1) as usize)
+        );
+        assert_eq!(
+            sample_var_index(draws.len(), boundary),
+            Ok((rank - 1) as usize)
+        );
+        assert_eq!(
+            sample_var_index(draws.len(), boundary.next_up()),
+            Ok(rank as usize)
+        );
+    }
+
+    assert!(matches!(
+        sample_var_index(0, 0.5),
+        Err(PricingError::EmptyInput(_))
+    ));
+    for invalid in [0.0, 1.0, -0.1, 1.1, f64::NAN, f64::INFINITY] {
+        assert!(matches!(
+            sample_var_index(100, invalid),
+            Err(PricingError::InvalidParameter(_))
+        ));
+    }
 }
 
 // ---------------------------------------------------------------------------

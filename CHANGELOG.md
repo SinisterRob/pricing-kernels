@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`underwriting_risk::sample_var_index`**: exposes the zero-based sorted-sample order-statistic index used by `sample_var` for callers that already hold sorted draws.
+
 ### Fixed (full actuarial review, 2026-11-27)
 - **Linear algebra (`linalg`)**: QR column norms and Householder reflectors are computed with infinity-norm scaling, so covariates of magnitude `1e160` or `1e-170` no longer fail with a false `SingularMatrix`. A NaN or negative `ridge_lambda` is rejected instead of being silently treated as `0`. `cholesky_invert` forms `L⁻ᵀL⁻¹` directly, about 3× fewer flops, and the result is exactly symmetric. A non-finite Cholesky diagonal reports `InvalidParameter` rather than "diagonal non-positive".
 - **Aggregate / cat (`underwriting_risk`)**: Panjer and FFT now detect grid truncation and circular wrap-around, and multi-component convolution rejects an `fft_size` below the combined support (exact, no aliasing; component mass deficits are checked since round 2) (`AGGREGATE_GRID_TOLERANCE` = 1e-6 lost mass / mean error) instead of returning silently biased distributions; `var`/`tvar` error beyond retained mass and TVaR ≥ VaR is guaranteed; ELT AEP rejects losses beyond the grid and uses mean-preserving Beta discretization (AEP mean = AAL to 1e-9); YLT Poisson sampler is exact for λ > 30 (normal approximation removed); floating-point quantile-rank errors fixed in `sample_var` and empirical PML.
