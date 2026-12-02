@@ -33,7 +33,7 @@ pub use aggregate::{
 pub use capital::{
     EulerAllocationResult, MyersReadAllocationResult, ScenarioMatrix, euler_rvar_allocation,
     euler_sd_allocation, euler_tvar_allocation, myers_read_allocation, sample_rvar, sample_tvar,
-    sample_var,
+    sample_var, sample_var_index,
 };
 pub use catastrophe::{
     EltSummary, EmpiricalPmlConvention, EventLossEntry, EventLossTable, YearLossTable, YltEvent,

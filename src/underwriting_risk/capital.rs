@@ -190,32 +190,51 @@ fn validate_lines(lines: &[&[f64]]) -> Result<usize, PricingError> {
 }
 
 /// Empirical Value-at-Risk `VaR_alpha(X)` (least-quantile order statistic) for `alpha in (0, 1)`.
+///
+/// Selects the order statistic in `O(n)` using [`sample_var_index`], comparing `alpha` against
+/// empirical CDF boundaries `rank / n` in probability space.
 pub fn sample_var(samples: &[f64], alpha: f64) -> Result<f64, PricingError> {
     validate_samples(samples)?;
+    let idx = sample_var_index(samples.len(), alpha)?;
+    let mut buf = samples.to_vec();
+    let (_, nth, _) = buf.select_nth_unstable_by(idx, f64::total_cmp);
+    Ok(*nth)
+}
+
+/// Zero-based index of [`sample_var`] in a sample sorted in ascending order.
+///
+/// Each empirical CDF boundary is the fraction `rank / sample_count` rounded to `f64`.
+/// At a boundary, this returns that rank's index; immediately above it, the next index.
+/// Requires `sample_count >= 1` and finite `alpha` in `(0, 1)`, matching [`sample_var`].
+pub fn sample_var_index(sample_count: usize, alpha: f64) -> Result<usize, PricingError> {
+    if sample_count == 0 {
+        return Err(PricingError::EmptyInput("samples must not be empty"));
+    }
     if !alpha.is_finite() || !(alpha > 0.0) || !(alpha < 1.0) {
         return Err(PricingError::InvalidParameter(
             "confidence level alpha must be finite and in (0, 1)",
         ));
     }
-    let mut sorted = samples.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    Ok(sorted[lower_quantile_index(sorted.len(), alpha)])
+    Ok(lower_quantile_index(sample_count, alpha))
 }
 
-/// Round-off allowance, in units of `f64::EPSILON` relative to `alpha * n`, when computing the
-/// empirical quantile rank `ceil(alpha * n)`. `alpha * n` carries at most a few ulps of
-/// representation + multiplication error (e.g. `0.28 * 100 = 28.000000000000004`), so `4` ulps
-/// snaps such products back to the intended integer without moving genuinely fractional ranks.
-const QUANTILE_RANK_ULPS: f64 = 4.0;
-
-/// Zero-based order-statistic index `ceil(alpha * n) - 1` of the lower empirical quantile
-/// `inf { x : F_n(x) >= alpha }`, robust to floating-point error in `alpha * n` (`n >= 1`).
+/// Zero-based order-statistic index of the lower empirical quantile
+/// `inf { x : F_n(x) >= alpha }` for `n >= 1` and finite `alpha`.
+///
+/// Compares `alpha` to the empirical CDF boundary `rank / n` in probability space:
+/// `alpha * n` can land just above an integer even when `alpha` equals the rounded CDF
+/// value, or round to the same integer for adjacent probability floats.
 pub(crate) fn lower_quantile_index(n: usize, alpha: f64) -> usize {
-    let target = alpha * (n as f64);
-    let tol = target.abs() * QUANTILE_RANK_ULPS * f64::EPSILON;
-    ((target - tol).ceil() as usize)
-        .saturating_sub(1)
-        .min(n.saturating_sub(1))
+    if alpha <= 0.0 {
+        return 0;
+    }
+    if alpha >= 1.0 {
+        return n.saturating_sub(1);
+    }
+    let size = n as f64;
+    let nearest = (alpha * size).round();
+    let rank = (nearest as usize).saturating_add(usize::from(alpha > nearest / size));
+    rank.saturating_sub(1).min(n.saturating_sub(1))
 }
 
 /// Exact coherent sample Range Value-at-Risk `RVaR_{p_low, p_high}(X)` (average of quantile

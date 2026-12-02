@@ -160,6 +160,7 @@ pub mod prelude {
         elt_aggregate_distribution, elt_occurrence_layer_expected_loss, elt_oep, elt_oep_pml,
         elt_summary, euler_rvar_allocation, euler_sd_allocation, euler_tvar_allocation,
         fft_aggregate_loss, kreps_marginal_risk_load, myers_read_allocation, panjer_recursion,
-        rmk_risk_adjusted_pricing, sample_rvar, sample_tvar, sample_var, simulate_ylt_from_elt,
+        rmk_risk_adjusted_pricing, sample_rvar, sample_tvar, sample_var, sample_var_index,
+        simulate_ylt_from_elt,
     };
 }
