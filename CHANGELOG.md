@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-04
+
+### Changed
+- Depend on published [`actuarial-core`](https://crates.io/crates/actuarial-core) `0.2.1` from crates.io (standalone CI and packaging ready).
+
+### Fixed (adversarial hardening pass)
+- **Catastrophe & aggregate DoS/OOM caps (`underwriting_risk`)**: fixed infinite loop in `Xoshiro256StarStar::sample_poisson` for large `annual_rate`; capped `n_years` (`10_000_000`), simulated YLT events (`50_000_000`), and `n_bins`/`n_steps`/`fft_size` (`4_194_304`); added `NaN`-safe `check_grid_adequacy` and moment overflow checks in `AggregateLossDistribution::from_pmf`.
+- **MBBEFD, ILF & EVT overflow/serde (`layers`)**: guarded `b * g` overflow in `MbbefdCurve::{exposure_curve, survival, mean_loss_ratio}` (preventing silent `0.0`); added finiteness checks in `SeverityDistribution::{limited_expected_value, excess_ratio, ilf_from_lev}`; enforced constructor invariants on deserialization for `LayerTower` and `RatingTable` (`#[serde(try_from)]`) plus `CommercialLayer::payout` and `FittedEvtDistribution::validate`; scale-normalized Gamma MLE initializer.
+- **Classification, trending, capital & experience**: checked `usize` overflow in `bspline_basis`; scale-normalized `variance_inflation_factors`, `euler_sd_allocation`, and `kreps_marginal_risk_load`; added `NaN`-safe feasibility/bracketing in `solve_capped_rate_off_balance`; added finiteness guards across `indication`, `parallelogram`, `trend`, `myers_read_allocation`, `ncci_erp`, `iso_erp`, `weighted_gini_index`, and `MultiplicativeRater::try_score`.
+- **WASM exports**: switched non-`wasm32` scratch buffers to `thread_local!` (eliminating multi-threaded data race under `--features wasm`) and sanitized C-ABI returns with `finite_or_nan`.
+
 ## [0.4.1] - 2026-12-04
 
 ### Changed
