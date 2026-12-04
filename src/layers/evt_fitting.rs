@@ -522,9 +522,60 @@ impl FittedEvtDistribution {
     /// (`BurrXii` with `alpha gamma > 1`) and normal-CDF (`InverseGaussian`) partial means;
     /// exact shifted-GPD and spliced body + GPD formulas, integrating only up to the finite
     /// upper support end `u + beta / |xi|` when `xi < 0`. Scale-aware adaptive Gauss–Kronrod
+    /// Validate that all distribution parameters are finite and within their mathematical domain.
+    pub fn validate(&self) -> Result<(), PricingError> {
+        let pos = |v: f64| v.is_finite() && v > 0.0;
+        let ok = match *self {
+            Self::Lognormal { mu, sigma } => mu.is_finite() && pos(sigma),
+            Self::ParetoII { alpha, lambda } => pos(alpha) && pos(lambda),
+            Self::Gamma { alpha, beta } => pos(alpha) && pos(beta),
+            Self::Weibull { k, lambda } => pos(k) && pos(lambda),
+            Self::BurrXii {
+                alpha,
+                gamma,
+                lambda,
+            } => pos(alpha) && pos(gamma) && pos(lambda),
+            Self::InverseGaussian { mu, lambda } => pos(mu) && pos(lambda),
+            Self::Gpd {
+                threshold,
+                xi,
+                beta,
+            } => threshold.is_finite() && threshold >= 0.0 && xi.is_finite() && pos(beta),
+            Self::SplicedBodyGpd {
+                body,
+                threshold,
+                body_param1,
+                body_param2,
+                body_weight,
+                xi,
+                beta,
+                ..
+            } => {
+                let body_ok = match body {
+                    SpliceBodyFamily::Lognormal => body_param1.is_finite() && pos(body_param2),
+                    SpliceBodyFamily::Weibull => pos(body_param1) && pos(body_param2),
+                };
+                body_ok
+                    && pos(threshold)
+                    && body_weight.is_finite()
+                    && (0.0..=1.0).contains(&body_weight)
+                    && xi.is_finite()
+                    && pos(beta)
+            }
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(PricingError::InvalidParameter(
+                "FittedEvtDistribution parameters are out of domain or non-finite",
+            ))
+        }
+    }
+
     /// quadrature of `S(x)` is used only where no closed form applies (`BurrXii` with
     /// `alpha gamma <= 1`, Weibull shape `k < 1 / 169`).
     pub fn limited_expected_value(&self, limit: f64) -> Result<f64, PricingError> {
+        self.validate()?;
         if !limit.is_finite() || !(limit >= 0.0) {
             return Err(PricingError::InvalidParameter(
                 "limit must be finite and non-negative",

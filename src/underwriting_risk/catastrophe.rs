@@ -423,9 +423,9 @@ pub fn elt_aggregate_distribution(
             "step must be finite and positive",
         ));
     }
-    if fft_size < 2 || !fft_size.is_power_of_two() {
+    if fft_size < 2 || !fft_size.is_power_of_two() || fft_size > MAX_CAT_FFT_SIZE {
         return Err(PricingError::InvalidParameter(
-            "fft_size must be a power of two >= 2",
+            "fft_size must be a power of two in 2..=4_194_304",
         ));
     }
 
@@ -487,6 +487,13 @@ pub fn elt_aggregate_distribution(
 // Catastrophe Year Loss Table (YLT) & Aggregate XL (AAD / AAL)
 // ===========================================================================
 
+/// Maximum allowed FFT grid size for catastrophe ELT aggregation (`4_194_304`).
+const MAX_CAT_FFT_SIZE: usize = 1 << 22;
+/// Maximum allowed simulation years in a `YearLossTable` (`10_000_000`).
+const MAX_YLT_YEARS: u32 = 10_000_000;
+/// Maximum allowed simulated events in `simulate_ylt_from_elt` (`50_000_000`).
+const MAX_YLT_EVENTS: usize = 50_000_000;
+
 /// Single simulated catastrophe event occurrence in a Year Loss Table (YLT).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct YltEvent {
@@ -525,9 +532,9 @@ impl TryFrom<YearLossTableRepr> for YearLossTable {
 impl YearLossTable {
     /// Construct and validate a [`YearLossTable`] spanning `n_years >= 1` simulation years.
     pub fn try_new(n_years: u32, events: Vec<YltEvent>) -> Result<Self, PricingError> {
-        if n_years == 0 {
+        if n_years == 0 || n_years > MAX_YLT_YEARS {
             return Err(PricingError::InvalidParameter(
-                "YearLossTable requires n_years >= 1",
+                "YearLossTable requires 1 <= n_years <= 10_000_000",
             ));
         }
         for ev in &events {
@@ -843,13 +850,22 @@ impl Xoshiro256StarStar {
         if !(lambda > 0.0) || !lambda.is_finite() {
             return 0;
         }
-        let chunks = (lambda / POISSON_KNUTH_MAX_LAMBDA).ceil().max(1.0);
-        let chunk_lambda = lambda / chunks;
+        if lambda > 10_000.0 {
+            let z = self.next_std_normal();
+            let raw = (lambda + lambda.sqrt() * z).round();
+            if raw <= 0.0 {
+                return 0;
+            }
+            if raw >= f64::from(u32::MAX) {
+                return u32::MAX;
+            }
+            return raw as u32;
+        }
+        let chunks = ((lambda / POISSON_KNUTH_MAX_LAMBDA).ceil().max(1.0)) as u32;
+        let chunk_lambda = lambda / f64::from(chunks);
         let mut total = 0u32;
-        let mut remaining = chunks;
-        while remaining > 0.0 {
+        for _ in 0..chunks {
             total = total.saturating_add(self.sample_poisson_knuth(chunk_lambda));
-            remaining -= 1.0;
         }
         total
     }
@@ -872,8 +888,10 @@ pub fn simulate_ylt_from_elt(
     n_years: u32,
     seed: u64,
 ) -> Result<YearLossTable, PricingError> {
-    if n_years == 0 {
-        return Err(PricingError::InvalidParameter("n_years must be >= 1"));
+    if n_years == 0 || n_years > MAX_YLT_YEARS {
+        return Err(PricingError::InvalidParameter(
+            "n_years must be in 1..=10_000_000",
+        ));
     }
     let summary = elt_summary(entries)?;
     if !(summary.total_annual_rate > 0.0) {
@@ -881,6 +899,12 @@ pub fn simulate_ylt_from_elt(
             n_years,
             events: Vec::new(),
         });
+    }
+    let expected_events = summary.total_annual_rate * f64::from(n_years);
+    if !expected_events.is_finite() || expected_events > MAX_YLT_EVENTS as f64 {
+        return Err(PricingError::OutOfBounds(
+            "expected simulated YLT event count exceeds safety cap (50_000_000)",
+        ));
     }
 
     let mut prepared = Vec::with_capacity(entries.len());
@@ -903,6 +927,11 @@ pub fn simulate_ylt_from_elt(
     let mut events = Vec::new();
     for year in 0..n_years {
         let count = rng.sample_poisson(summary.total_annual_rate);
+        if events.len().saturating_add(count as usize) > MAX_YLT_EVENTS {
+            return Err(PricingError::OutOfBounds(
+                "simulated YLT event count exceeded safety cap (50_000_000)",
+            ));
+        }
         for _ in 0..count {
             let u = rng.next_f64();
             let idx = cum_rates

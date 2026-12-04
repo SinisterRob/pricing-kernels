@@ -264,6 +264,11 @@ pub fn calculate_rate_indication(
             * p.loss_trend_factor
             * p.alae_load_factor
             * spec.expenses.ulae_factor;
+        if !proj_prem.is_finite() || !(proj_prem > 0.0) || !proj_loss.is_finite() {
+            return Err(PricingError::OutOfBounds(
+                "projected earned premium or loss overflowed or underflowed to zero",
+            ));
+        }
 
         let w = match p.weight {
             Some(w) => {
@@ -286,9 +291,9 @@ pub fn calculate_rate_indication(
         weight_sum += w;
     }
 
-    if !(weight_sum > 0.0) {
+    if !weight_sum.is_finite() || !(weight_sum > 0.0) {
         return Err(PricingError::NonPositiveValue(
-            "sum of period weights must be strictly positive",
+            "sum of period weights must be finite and strictly positive",
         ));
     }
 
@@ -327,6 +332,20 @@ pub fn calculate_rate_indication(
     let indicated_rate_per_exposure =
         (projected_pure_premium + spec.expenses.fixed_expense_per_exposure) / plr;
     let pure_premium_indicated_change = indicated_rate_per_exposure / current_average_rate - 1.0;
+
+    if !total_prem.is_finite()
+        || !total_loss.is_finite()
+        || !total_exp.is_finite()
+        || !weighted_lr.is_finite()
+        || !indicated_rate_change.is_finite()
+        || !indicated_rate_per_exposure.is_finite()
+        || !current_average_rate.is_finite()
+        || !pure_premium_indicated_change.is_finite()
+    {
+        return Err(PricingError::OutOfBounds(
+            "rate indication calculation overflowed floating-point range",
+        ));
+    }
 
     let credibility_weighted_change = spec
         .credibility_z

@@ -82,6 +82,16 @@ pub fn calculate_iso_experience_mod(
     let aer = actual_ratable_loss / spec.expected_basic_limits_loss;
     let mod_unrounded = (1.0 + z * (aer - 1.0)) * spec.balance_factor;
     let mod_rounded = (mod_unrounded * 1000.0).round() / 1000.0;
+    if !z.is_finite()
+        || !actual_ratable_loss.is_finite()
+        || !aer.is_finite()
+        || !mod_unrounded.is_finite()
+        || !mod_rounded.is_finite()
+    {
+        return Err(PricingError::OutOfBounds(
+            "ISO experience modification factor overflowed floating-point range",
+        ));
+    }
 
     Ok(IsoErpResult {
         credibility_z: z,

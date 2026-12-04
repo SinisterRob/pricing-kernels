@@ -19,8 +19,23 @@ use crate::trending::{RateChange, parallelogram_on_level_factor};
 
 const MAX_CLAIMS: usize = 256;
 
+#[cfg(target_arch = "wasm32")]
 static mut CLAIM_AMOUNTS: [f64; MAX_CLAIMS] = [0.0; MAX_CLAIMS];
+#[cfg(target_arch = "wasm32")]
 static mut CLAIM_MED_ONLY: [u8; MAX_CLAIMS] = [0; MAX_CLAIMS];
+
+#[cfg(not(target_arch = "wasm32"))]
+std::thread_local! {
+    static CLAIM_AMOUNTS: core::cell::UnsafeCell<[f64; MAX_CLAIMS]> =
+        const { core::cell::UnsafeCell::new([0.0; MAX_CLAIMS]) };
+    static CLAIM_MED_ONLY: core::cell::UnsafeCell<[u8; MAX_CLAIMS]> =
+        const { core::cell::UnsafeCell::new([0; MAX_CLAIMS]) };
+}
+
+#[inline]
+fn finite_or_nan(v: f64) -> f64 {
+    if v.is_finite() { v } else { f64::NAN }
+}
 
 /// Maximum number of claims supported by the static WASM scratch buffers.
 #[unsafe(no_mangle)]
@@ -31,13 +46,27 @@ pub extern "C" fn pk_max_claims() -> u32 {
 /// Pointer to the `f64` claim incurred-amount scratch buffer (`MAX_CLAIMS` elements).
 #[unsafe(no_mangle)]
 pub extern "C" fn pk_claim_amounts_ptr() -> *mut f64 {
-    core::ptr::addr_of_mut!(CLAIM_AMOUNTS).cast()
+    #[cfg(target_arch = "wasm32")]
+    {
+        core::ptr::addr_of_mut!(CLAIM_AMOUNTS).cast()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        CLAIM_AMOUNTS.with(|buf| buf.get().cast())
+    }
 }
 
 /// Pointer to the `u8` medical-only flag scratch buffer (`0` = indemnity, non-zero = med-only).
 #[unsafe(no_mangle)]
 pub extern "C" fn pk_claim_med_only_ptr() -> *mut u8 {
-    core::ptr::addr_of_mut!(CLAIM_MED_ONLY).cast()
+    #[cfg(target_arch = "wasm32")]
+    {
+        core::ptr::addr_of_mut!(CLAIM_MED_ONLY).cast()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        CLAIM_MED_ONLY.with(|buf| buf.get().cast())
+    }
 }
 
 macro_rules! pk_ilf_export {
@@ -47,7 +76,7 @@ macro_rules! pk_ilf_export {
         pub extern "C" fn $fn_name($($arg: f64),+, limit: f64, basic_limit: f64) -> f64 {
             SeverityDistribution::$variant { $($field),+ }
                 .increased_limits_factor(limit, basic_limit)
-                .unwrap_or(f64::NAN)
+                .map_or(f64::NAN, finite_or_nan)
         }
     };
 }
@@ -129,11 +158,11 @@ pub extern "C" fn pk_ncci_experience_mod(
         return f64::NAN;
     }
     let mut claims = Vec::with_capacity(count);
-    let amounts_ptr = core::ptr::addr_of!(CLAIM_AMOUNTS).cast::<f64>();
-    let med_ptr = core::ptr::addr_of!(CLAIM_MED_ONLY).cast::<u8>();
+    let amounts_ptr = pk_claim_amounts_ptr().cast_const();
+    let med_ptr = pk_claim_med_only_ptr().cast_const();
     for i in 0..count {
-        // SAFETY: Single-threaded WASM host; `i < count <= MAX_CLAIMS` stays within
-        // the static scratch buffers initialized to valid `f64` / `u8` values.
+        // SAFETY: `wasm32` is single-threaded and non-`wasm32` uses thread-local buffers;
+        // `i < count <= MAX_CLAIMS` stays within initialized `f64` / `u8` arrays.
         let (incurred, med_only) =
             unsafe { (amounts_ptr.add(i).read(), med_ptr.add(i).read() != 0) };
         claims.push(ExperienceClaim {
@@ -149,5 +178,6 @@ pub extern "C" fn pk_ncci_experience_mod(
         ballast_b,
         apply_era: apply_era != 0,
     };
-    calculate_ncci_experience_mod(&spec, &claims).map_or(f64::NAN, |res| res.mod_factor)
+    calculate_ncci_experience_mod(&spec, &claims)
+        .map_or(f64::NAN, |res| finite_or_nan(res.mod_factor))
 }

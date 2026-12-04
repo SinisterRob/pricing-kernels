@@ -142,13 +142,28 @@ impl TwoStepTrendModel {
         historical_years: f64,
         prospective_years: f64,
     ) -> Result<f64, PricingError> {
+        if !self.historical_rate.is_finite()
+            || !self.prospective_rate.is_finite()
+            || !(self.historical_rate > -1.0)
+            || !(self.prospective_rate > -1.0)
+        {
+            return Err(PricingError::InvalidParameter(
+                "trend rates must be finite and > -1.0",
+            ));
+        }
         if !historical_years.is_finite() || !prospective_years.is_finite() {
             return Err(PricingError::InvalidParameter(
                 "trend periods must be finite",
             ));
         }
-        Ok((1.0 + self.historical_rate).powf(historical_years)
-            * (1.0 + self.prospective_rate).powf(prospective_years))
+        let factor = (1.0 + self.historical_rate).powf(historical_years)
+            * (1.0 + self.prospective_rate).powf(prospective_years);
+        if !factor.is_finite() {
+            return Err(PricingError::OutOfBounds(
+                "two-step trend factor overflowed floating-point range",
+            ));
+        }
+        Ok(factor)
     }
 
     /// Apply the two-step trend factor to a historical loss cost or average premium.

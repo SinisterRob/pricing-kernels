@@ -119,7 +119,13 @@ where
         ));
     }
 
-    Ok(level / average_historical_level)
+    let factor = level / average_historical_level;
+    if !factor.is_finite() {
+        return Err(PricingError::OutOfBounds(
+            "on-level factor overflowed floating-point range",
+        ));
+    }
+    Ok(factor)
 }
 
 /// Exact Geometric Parallelogram Method for Calendar-Year **earned** on-level factors

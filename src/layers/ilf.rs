@@ -120,7 +120,13 @@ where
     if !(lev_base > 0.0) {
         return Err(PricingError::SingularMatrix("base limit LEV is zero"));
     }
-    Ok(lev_limit / lev_base)
+    let ratio = lev_limit / lev_base;
+    if !ratio.is_finite() {
+        return Err(PricingError::OutOfBounds(
+            "ILF ratio overflowed floating-point range",
+        ));
+    }
+    Ok(ratio)
 }
 
 impl SeverityDistribution {
@@ -473,7 +479,9 @@ impl SeverityDistribution {
             }
             Self::Gamma { shape, scale } => {
                 let z = limit / scale;
-                shape * scale * gamma_p(shape + 1.0, z) + limit * gamma_q(*shape, z)
+                let gp = gamma_p(shape + 1.0, z);
+                let body = if gp == 0.0 { 0.0 } else { shape * scale * gp };
+                body + limit * gamma_q(*shape, z)
             }
             Self::SplicedGammaPareto {
                 shape,
@@ -512,7 +520,12 @@ impl SeverityDistribution {
                 }
             }
         };
-        Ok(lev)
+        if !lev.is_finite() {
+            return Err(PricingError::OutOfBounds(
+                "limited expected value overflowed floating-point range",
+            ));
+        }
+        Ok(lev.clamp(0.0, limit))
     }
 
     /// Calculate pure-loss Increased Limits Factor (ILF) relative to a base limit
@@ -552,13 +565,15 @@ impl SeverityDistribution {
 
     /// Calculate excess ratio `R(retention) = E[(X - retention)_+] / E[X] = 1 - E[X ∧ retention] / E[X]`.
     pub fn excess_ratio(&self, retention: f64) -> Result<f64, PricingError> {
-        let mean = self
-            .unbounded_mean()?
-            .ok_or(PricingError::InvalidParameter(
-                "excess ratio requires a finite unbounded mean",
-            ))?;
+        let mean = self.unbounded_mean()?.filter(|m| m.is_finite()).ok_or(
+            PricingError::InvalidParameter("excess ratio requires a finite unbounded mean"),
+        )?;
         let lev = self.limited_expected_value(retention)?;
-        Ok(((mean - lev) / mean).clamp(0.0, 1.0))
+        let ratio = (mean - lev) / mean;
+        if !ratio.is_finite() {
+            return Err(PricingError::OutOfBounds("excess ratio became non-finite"));
+        }
+        Ok(ratio.clamp(0.0, 1.0))
     }
 
     /// Expected loss cost in a 100%-participation excess layer `limit xs attachment`:
@@ -625,7 +640,7 @@ impl CommercialLayer {
     /// `Payout = Participation * min(L, max(0, X - A))`
     #[inline]
     pub fn payout(&self, gross_loss: f64) -> f64 {
-        if !gross_loss.is_finite() {
+        if !gross_loss.is_finite() || self.validate().is_err() {
             return f64::NAN;
         }
         if gross_loss <= self.attachment {
@@ -637,13 +652,27 @@ impl CommercialLayer {
     }
 }
 
+#[derive(Deserialize)]
+struct LayerTowerRepr {
+    layers: Vec<CommercialLayer>,
+}
+
 /// Ordered tower of commercial excess insurance layers (`Vec<CommercialLayer>`).
 ///
 /// Useful for pricing multi-layer excess towers and treaty programs against a common
 /// [`SeverityDistribution`] or occurrence loss.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "LayerTowerRepr")]
 pub struct LayerTower {
     layers: Vec<CommercialLayer>,
+}
+
+impl TryFrom<LayerTowerRepr> for LayerTower {
+    type Error = PricingError;
+
+    fn try_from(repr: LayerTowerRepr) -> Result<Self, Self::Error> {
+        Self::try_new(repr.layers)
+    }
 }
 
 impl LayerTower {

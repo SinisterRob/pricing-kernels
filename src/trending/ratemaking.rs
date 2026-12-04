@@ -416,6 +416,15 @@ pub fn two_step_premium_trend(
     let past_trend_factor = (1.0 + fitted_annual_drift).powf(dt_past);
     let future_trend_factor = (1.0 + g_fut).powf(dt_future);
     let combined_trend_factor = past_trend_factor * future_trend_factor;
+    if !fitted_annual_drift.is_finite()
+        || !past_trend_factor.is_finite()
+        || !future_trend_factor.is_finite()
+        || !combined_trend_factor.is_finite()
+    {
+        return Err(PricingError::OutOfBounds(
+            "premium trend factor overflowed floating-point range",
+        ));
+    }
 
     Ok(PremiumTrendResult {
         fitted_annual_drift,
@@ -497,7 +506,17 @@ pub fn solve_capped_rate_off_balance(
     let sum_lo: f64 = lo_bounds.iter().sum();
     let sum_hi: f64 = hi_bounds.iter().sum();
 
-    if target_total < sum_lo - 1e-12 * total_curr || target_total > sum_hi + 1e-12 * total_curr {
+    if !total_curr.is_finite()
+        || !target_total.is_finite()
+        || !sum_lo.is_finite()
+        || !sum_hi.is_finite()
+    {
+        return Err(PricingError::OutOfBounds(
+            "rate capping totals overflowed floating-point range",
+        ));
+    }
+    if !(target_total >= sum_lo - 1e-12 * total_curr && target_total <= sum_hi + 1e-12 * total_curr)
+    {
         return Err(PricingError::OutOfBounds(
             "target_change is infeasible given [min_change, max_change] capping bounds",
         ));
@@ -530,10 +549,15 @@ pub fn solve_capped_rate_off_balance(
     let mut b = 2.0_f64;
     let mut fb = eval_f(b);
     expand = 0;
-    while fb < 0.0 && expand < 80 {
+    while fb < 0.0 && expand < 1000 && b.is_finite() {
         b *= 2.0;
         fb = eval_f(b);
         expand += 1;
+    }
+    if !b.is_finite() || !fb.is_finite() || fb < 0.0 {
+        return Err(PricingError::OutOfBounds(
+            "failed to bracket off-balance factor gamma within finite f64 range",
+        ));
     }
 
     // Brent's method on monotone piecewise-linear F(gamma) = 0.

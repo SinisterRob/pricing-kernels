@@ -266,6 +266,11 @@ impl AggregateLossDistribution {
             variance += p * diff * diff;
         }
         let variance = variance.max(0.0);
+        if !mean.is_finite() || !variance.is_finite() {
+            return Err(PricingError::OutOfBounds(
+                "aggregate distribution moments overflowed floating-point range",
+            ));
+        }
         Ok(Self {
             step,
             pmf,
@@ -422,6 +427,9 @@ impl AggregateLossDistribution {
     }
 }
 
+/// Maximum allowed grid size for Panjer, FFT, and severity discretization (`4_194_304`).
+const MAX_AGGREGATE_GRID_SIZE: usize = 1 << 22;
+
 /// Mean-preserving LEV discretization of a continuous `SeverityDistribution` onto grid
 /// `0, step, 2*step, ..., (n_bins - 1)*step` (Klugman, Panjer & Willmot, Ch. 9).
 ///
@@ -438,8 +446,10 @@ pub fn discretize_severity_mean_preserving(
             "discretization step must be finite and positive",
         ));
     }
-    if n_bins < 2 {
-        return Err(PricingError::InvalidParameter("n_bins must be at least 2"));
+    if !(2..=MAX_AGGREGATE_GRID_SIZE).contains(&n_bins) {
+        return Err(PricingError::InvalidParameter(
+            "n_bins must be in 2..=4_194_304",
+        ));
     }
 
     let mut lev = Vec::with_capacity(n_bins);
@@ -504,11 +514,13 @@ fn check_grid_adequacy(
     mass_msg: &'static str,
     mean_msg: &'static str,
 ) -> Result<(), PricingError> {
-    if (1.0 - dist.total_mass()).abs() > AGGREGATE_GRID_TOLERANCE + round_off.mass {
+    if !((1.0 - dist.total_mass()).abs() <= AGGREGATE_GRID_TOLERANCE + round_off.mass) {
         return Err(PricingError::OutOfBounds(mass_msg));
     }
     let scale = expected_mean.abs().max(dist.step);
-    if (dist.mean - expected_mean).abs() > AGGREGATE_GRID_TOLERANCE * scale + round_off.mean {
+    if !expected_mean.is_finite()
+        || !((dist.mean - expected_mean).abs() <= AGGREGATE_GRID_TOLERANCE * scale + round_off.mean)
+    {
         return Err(PricingError::OutOfBounds(mean_msg));
     }
     Ok(())
@@ -568,8 +580,10 @@ pub fn panjer_recursion(
             "step must be finite and positive",
         ));
     }
-    if n_steps == 0 {
-        return Err(PricingError::InvalidParameter("n_steps must be >= 1"));
+    if n_steps == 0 || n_steps > MAX_AGGREGATE_GRID_SIZE {
+        return Err(PricingError::InvalidParameter(
+            "n_steps must be in 1..=4_194_304",
+        ));
     }
 
     let (a, b) = freq.panjer_ab();
@@ -716,9 +730,13 @@ pub fn fft_aggregate_loss(
             "step must be finite and positive",
         ));
     }
-    if fft_size < 2 || !fft_size.is_power_of_two() || fft_size < severity_pmf.len() {
+    if fft_size < 2
+        || !fft_size.is_power_of_two()
+        || fft_size < severity_pmf.len()
+        || fft_size > MAX_AGGREGATE_GRID_SIZE
+    {
         return Err(PricingError::InvalidParameter(
-            "fft_size must be a power of two >= severity_pmf.len()",
+            "fft_size must be a power of two in severity_pmf.len()..=4_194_304",
         ));
     }
     let theta = tilt.unwrap_or(0.0);
@@ -826,9 +844,9 @@ pub fn convolve_independent_aggregates(
             "at least one aggregate component is required",
         ));
     }
-    if fft_size < 2 || !fft_size.is_power_of_two() {
+    if fft_size < 2 || !fft_size.is_power_of_two() || fft_size > MAX_AGGREGATE_GRID_SIZE {
         return Err(PricingError::InvalidParameter(
-            "fft_size must be a power of two >= 2",
+            "fft_size must be a power of two in 2..=4_194_304",
         ));
     }
     let step = components[0].step;

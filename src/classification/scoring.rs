@@ -104,7 +104,13 @@ impl MultiplicativeRater {
     pub fn try_score(&self, exposure: f64, factors: &[f64]) -> Result<f64, PricingError> {
         self.validate()?;
         Self::validate_policy(exposure, factors)?;
-        Ok(self.score(exposure, factors))
+        let prem = self.score(exposure, factors);
+        if !prem.is_finite() {
+            return Err(PricingError::OutOfBounds(
+                "policy premium overflowed floating-point range",
+            ));
+        }
+        Ok(prem)
     }
 
     #[inline]

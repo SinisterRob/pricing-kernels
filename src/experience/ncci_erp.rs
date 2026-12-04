@@ -189,7 +189,11 @@ fn ratable_claim_loss(
     Ok(loss)
 }
 
-fn finalize_mod(spec: &NcciErpSpec, actual_primary: f64, actual_excess: f64) -> NcciErpResult {
+fn finalize_mod(
+    spec: &NcciErpSpec,
+    actual_primary: f64,
+    actual_excess: f64,
+) -> Result<NcciErpResult, PricingError> {
     let expected_primary = spec.expected_losses * spec.d_ratio;
     let expected_excess = spec.expected_losses * (1.0 - spec.d_ratio);
 
@@ -202,8 +206,13 @@ fn finalize_mod(spec: &NcciErpSpec, actual_primary: f64, actual_excess: f64) -> 
 
     let mod_factor_unrounded = numerator / denominator;
     let mod_factor = round_mod_half_up(mod_factor_unrounded);
+    if !mod_factor_unrounded.is_finite() || !mod_factor.is_finite() {
+        return Err(PricingError::OutOfBounds(
+            "NCCI experience modification factor overflowed floating-point range",
+        ));
+    }
 
-    NcciErpResult {
+    Ok(NcciErpResult {
         mod_factor,
         mod_factor_unrounded,
         actual_primary,
@@ -212,7 +221,7 @@ fn finalize_mod(spec: &NcciErpSpec, actual_primary: f64, actual_excess: f64) -> 
         expected_excess,
         ratable_excess_actual,
         ratable_excess_expected,
-    }
+    })
 }
 
 /// Compute Workers' Compensation Experience Modification according to the NCCI formula:
@@ -237,7 +246,7 @@ pub fn calculate_ncci_experience_mod(
         actual_excess += (loss - spec.split_point).max(0.0);
     }
 
-    Ok(finalize_mod(spec, actual_primary, actual_excess))
+    finalize_mod(spec, actual_primary, actual_excess)
 }
 
 /// NCCI Experience Modification from claims grouped by accident (`accidents[a]` = all claims
@@ -280,7 +289,7 @@ pub fn calculate_ncci_experience_mod_by_accident(
         actual_excess += (acc_total - acc_primary).max(0.0);
     }
 
-    Ok(finalize_mod(spec, actual_primary, actual_excess))
+    finalize_mod(spec, actual_primary, actual_excess)
 }
 
 /// Compute statewide or line-wide experience rating off-balance factor:

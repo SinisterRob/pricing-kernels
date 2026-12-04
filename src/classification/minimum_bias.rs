@@ -4,14 +4,31 @@
 use crate::error::{PricingError, SolverOptions};
 use serde::{Deserialize, Serialize};
 
+#[derive(Deserialize)]
+struct RatingTableRepr {
+    n_rows: usize,
+    n_cols: usize,
+    exposures: Vec<f64>,
+    losses: Vec<f64>,
+}
+
 /// Validated two-dimensional classification rating table (`n_rows × n_cols`) of
 /// exposures and observed average loss costs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RatingTableRepr")]
 pub struct RatingTable {
     n_rows: usize,
     n_cols: usize,
     exposures: Vec<f64>,
     losses: Vec<f64>,
+}
+
+impl TryFrom<RatingTableRepr> for RatingTable {
+    type Error = PricingError;
+
+    fn try_from(repr: RatingTableRepr) -> Result<Self, Self::Error> {
+        Self::try_new(repr.n_rows, repr.n_cols, repr.exposures, repr.losses)
+    }
 }
 
 impl RatingTable {

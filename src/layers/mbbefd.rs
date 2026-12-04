@@ -176,6 +176,11 @@ impl MbbefdCurve {
             // Total-loss-only (g == 1 or b == 0): G(d) = d.
             return Ok(d);
         };
+        if !u.is_finite() {
+            return Err(PricingError::OutOfBounds(
+                "MBBEFD product b * g overflowed floating-point range",
+            ));
+        }
         // Bernegger (1997) eq. 3.3 rewritten without cancellation:
         // G(d) = ln(1 + u q(d)) / ln(1 + u), u = b g - 1, q(d) = (1 - b^d) / (1 - b).
         // The b = 1 (q = d) and b g = 1 (G = q) limits are continuous members.
@@ -225,6 +230,11 @@ impl MbbefdCurve {
         let Some((u, beta)) = self.stable_coordinates() else {
             return Ok(1.0);
         };
+        if !u.is_finite() {
+            return Err(PricingError::OutOfBounds(
+                "MBBEFD product b * g overflowed floating-point range",
+            ));
+        }
         // S(x) = b^x / (1 + u q(x)), algebraically identical to Bernegger (1997)
         // `(1 - b) b^x / ((g - 1) b + (1 - b g) b^x)` but free of 0/0 at b = 1.
         let bg = self.b * self.g;
@@ -248,6 +258,11 @@ impl MbbefdCurve {
         let Some((u, beta)) = self.stable_coordinates() else {
             return Ok(1.0);
         };
+        if !u.is_finite() {
+            return Err(PricingError::OutOfBounds(
+                "MBBEFD product b * g overflowed floating-point range",
+            ));
+        }
         // E[X] = 1 / G'(0) = [(b - 1) / ln b] * [ln(b g) / (b g - 1)], each factor
         // evaluated as a relative `expm1`/`ln_1p` ratio that is exactly 1 at its limit.
         let bg = self.b * self.g;

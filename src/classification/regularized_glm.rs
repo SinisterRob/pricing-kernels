@@ -1003,7 +1003,10 @@ pub fn bspline_basis(
     if xs.is_empty() {
         return Err(PricingError::EmptyInput("xs must not be empty"));
     }
-    if knots.len() < 2 * degree + 2 {
+    let min_knots = degree.checked_mul(2).and_then(|v| v.checked_add(2)).ok_or(
+        PricingError::InvalidParameter("B-spline degree overflows usize"),
+    )?;
+    if knots.len() < min_knots {
         return Err(PricingError::InvalidParameter(
             "knots.len() must be at least 2 * degree + 2",
         ));
@@ -1025,7 +1028,10 @@ pub fn bspline_basis(
         ));
     }
     let n = xs.len();
-    let mut out = vec![0.0; n * n_basis];
+    let total = n.checked_mul(n_basis).ok_or(PricingError::OutOfBounds(
+        "B-spline basis matrix dimensions overflow usize",
+    ))?;
+    let mut out = vec![0.0; total];
 
     let mut b_prev = vec![0.0; m];
     let mut b_curr = vec![0.0; m];
@@ -1102,7 +1108,10 @@ pub fn natural_cubic_spline_basis(
     let xi_km1 = knots[k_len - 2];
     let denom_km1 = xi_k - xi_km1;
     let n = xs.len();
-    let mut out = vec![0.0; n * k_len];
+    let total = n.checked_mul(k_len).ok_or(PricingError::OutOfBounds(
+        "natural cubic spline basis matrix dimensions overflow usize",
+    ))?;
+    let mut out = vec![0.0; total];
 
     for (row, &x) in xs.iter().enumerate() {
         require_finite(x, "evaluation point x must be finite")?;

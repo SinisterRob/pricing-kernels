@@ -71,9 +71,14 @@ pub fn weighted_gini_index(
         total_exp += exposures[i];
         total_loss += actual_losses[i];
     }
-    if !(total_loss > 0.0) {
+    if !total_exp.is_finite() || !(total_exp > 0.0) {
+        return Err(PricingError::OutOfBounds(
+            "total exposures overflowed or is non-positive",
+        ));
+    }
+    if !total_loss.is_finite() || !(total_loss > 0.0) {
         return Err(PricingError::NonPositiveValue(
-            "total actual_losses must be positive for Lorenz/Gini calculation",
+            "total actual_losses must be finite and positive for Lorenz/Gini calculation",
         ));
     }
 
@@ -515,21 +520,35 @@ pub fn variance_inflation_factors(
         *m /= nf;
     }
 
+    // Scale-normalize per feature before squaring to prevent overflow on large-magnitude predictors.
+    let mut scales = vec![0.0_f64; n_features];
+    for i in 0..n_samples {
+        let row = &predictors[i * n_features..(i + 1) * n_features];
+        for j in 0..n_features {
+            let d = (row[j] - means[j]).abs();
+            if d > scales[j] {
+                scales[j] = d;
+            }
+        }
+    }
     let mut stds = vec![0.0; n_features];
     for i in 0..n_samples {
         let row = &predictors[i * n_features..(i + 1) * n_features];
         for j in 0..n_features {
-            let d = row[j] - means[j];
-            stds[j] += d * d;
+            if scales[j] > 0.0 {
+                let d = (row[j] - means[j]) / scales[j];
+                stds[j] += d * d;
+            }
         }
     }
-    for (s, &mean) in stds.iter_mut().zip(means.iter()) {
-        *s = (*s).sqrt();
-        if *s <= 1e-14 * mean.abs().max(1.0) {
+    for j in 0..n_features {
+        let s = stds[j].sqrt() * scales[j];
+        if !s.is_finite() || s <= 1e-14 * means[j].abs().max(1.0) {
             return Err(PricingError::SingularMatrix(
-                "constant predictor column encountered in VIF (exclude intercept column)",
+                "constant or non-finite predictor column encountered in VIF (exclude intercept column)",
             ));
         }
+        stds[j] = s;
     }
     if n_features == 1 {
         return Ok(vec![1.0]);

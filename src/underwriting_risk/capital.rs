@@ -451,13 +451,34 @@ pub fn euler_sd_allocation(
         }
     }
     let portfolio_mean = agg.iter().sum::<f64>() * inv_n;
-    let portfolio_var = agg
+    if !portfolio_mean.is_finite() {
+        return Err(PricingError::OutOfBounds(
+            "portfolio mean overflowed floating-point range",
+        ));
+    }
+    let agg_scale = agg
         .iter()
-        .map(|&s| (s - portfolio_mean).powi(2))
-        .sum::<f64>()
-        * inv_n;
-    let portfolio_sd = portfolio_var.sqrt();
+        .map(|&s| (s - portfolio_mean).abs())
+        .fold(0.0_f64, f64::max);
+    let portfolio_sd = if agg_scale > 0.0 {
+        let scaled_var = agg
+            .iter()
+            .map(|&s| {
+                let d = (s - portfolio_mean) / agg_scale;
+                d * d
+            })
+            .sum::<f64>()
+            * inv_n;
+        agg_scale * scaled_var.sqrt()
+    } else {
+        0.0
+    };
     let portfolio_risk_measure = portfolio_mean + kappa * portfolio_sd;
+    if !portfolio_sd.is_finite() || !portfolio_risk_measure.is_finite() {
+        return Err(PricingError::OutOfBounds(
+            "portfolio standard deviation or risk measure overflowed floating-point range",
+        ));
+    }
 
     let mut standalone_means = Vec::with_capacity(d);
     let mut standalone_risk_measures = Vec::with_capacity(d);
@@ -468,20 +489,41 @@ pub fn euler_sd_allocation(
 
     for line in lines {
         let mean = line.iter().sum::<f64>() * inv_n;
-        let var = line.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() * inv_n;
-        let standalone = mean + kappa * var.sqrt();
-        let cap = if portfolio_sd > 0.0 {
-            let cov = line
+        let line_scale = line
+            .iter()
+            .map(|&x| (x - mean).abs())
+            .fold(0.0_f64, f64::max);
+        let line_sd = if line_scale > 0.0 {
+            let sv = line
                 .iter()
-                .zip(agg.iter())
-                .map(|(&x, &s)| (x - mean) * (s - portfolio_mean))
+                .map(|&x| {
+                    let d = (x - mean) / line_scale;
+                    d * d
+                })
                 .sum::<f64>()
                 * inv_n;
-            kappa * cov / portfolio_sd
+            line_scale * sv.sqrt()
+        } else {
+            0.0
+        };
+        let standalone = mean + kappa * line_sd;
+        let cap = if portfolio_sd > 0.0 && agg_scale > 0.0 {
+            let cov_over_scale = line
+                .iter()
+                .zip(agg.iter())
+                .map(|(&x, &s)| (x - mean) * ((s - portfolio_mean) / agg_scale))
+                .sum::<f64>()
+                * inv_n;
+            kappa * cov_over_scale / (portfolio_sd / agg_scale)
         } else {
             0.0
         };
         let alloc = mean + cap;
+        if !standalone.is_finite() || !cap.is_finite() || !alloc.is_finite() {
+            return Err(PricingError::OutOfBounds(
+                "Euler SD allocation overflowed floating-point range",
+            ));
+        }
         standalone_means.push(mean);
         standalone_risk_measures.push(standalone);
         allocated_total.push(alloc);
@@ -575,9 +617,9 @@ pub fn myers_read_allocation(
     }
 
     let portfolio_liability = agg.iter().sum::<f64>() * inv_n;
-    if !(portfolio_liability > 0.0) {
+    if !portfolio_liability.is_finite() || !(portfolio_liability > 0.0) {
         return Err(PricingError::NonPositiveValue(
-            "portfolio expected liability must be positive",
+            "portfolio expected liability must be finite and positive",
         ));
     }
 
@@ -603,6 +645,15 @@ pub fn myers_read_allocation(
     let default_put_value = default_put_sum * inv_n;
     let default_value_ratio = default_put_value / portfolio_liability;
     let cond_tail_agg = tail_agg_sum / (default_count as f64);
+    if !portfolio_surplus.is_finite()
+        || !portfolio_surplus_ratio.is_finite()
+        || !default_put_value.is_finite()
+        || !cond_tail_agg.is_finite()
+    {
+        return Err(PricingError::OutOfBounds(
+            "Myers-Read portfolio quantities overflowed floating-point range",
+        ));
+    }
 
     let mut line_liabilities = Vec::with_capacity(d);
     let mut conditional_tail_losses = Vec::with_capacity(d);

@@ -410,25 +410,34 @@ pub fn fit_severity_mle(
     let (total_w, uncensored_w, n_censored) = validate_observations(observations)?;
 
     // Sample moments on uncensored excess/ground-up observations for robust starting values.
-    let mut sum_x = 0.0;
-    let mut sum_x2 = 0.0;
-    let mut sum_lnx = 0.0;
-    let mut sum_lnx2 = 0.0;
+    let mut max_uncensored = 0.0_f64;
     let mut has_trunc = false;
     for obs in observations {
         if obs.deductible > 0.0 {
             has_trunc = true;
         }
+        if !obs.is_censored && obs.loss > max_uncensored {
+            max_uncensored = obs.loss;
+        }
+    }
+    let scale_norm = max_uncensored.max(f64::MIN_POSITIVE);
+    let mut sum_x_norm = 0.0;
+    let mut sum_x2_norm = 0.0;
+    let mut sum_lnx = 0.0;
+    let mut sum_lnx2 = 0.0;
+    for obs in observations {
         if !obs.is_censored {
-            sum_x += obs.weight * obs.loss;
-            sum_x2 += obs.weight * obs.loss * obs.loss;
+            let xn = obs.loss / scale_norm;
+            sum_x_norm += obs.weight * xn;
+            sum_x2_norm += obs.weight * xn * xn;
             let lnx = obs.loss.ln();
             sum_lnx += obs.weight * lnx;
             sum_lnx2 += obs.weight * lnx * lnx;
         }
     }
     // Data scale for scale-equivariant optimizer coordinates (weighted mean of uncensored losses).
-    let scale_ref = sum_x / uncensored_w;
+    let mean_norm = sum_x_norm / uncensored_w;
+    let scale_ref = mean_norm * scale_norm;
     if !scale_ref.is_finite() || !(scale_ref > 0.0) {
         return Err(PricingError::InvalidParameter(
             "severity sample mean must be finite and positive",
@@ -436,9 +445,10 @@ pub fn fit_severity_mle(
     }
     let ln_scale = scale_ref.ln();
     let mean_x = scale_ref;
-    let var_x = (sum_x2 / uncensored_w - mean_x * mean_x)
-        .max(MIN_START_CV2 * mean_x * mean_x)
-        .min(MAX_START_CV2 * mean_x * mean_x);
+    let var_norm = (sum_x2_norm / uncensored_w - mean_norm * mean_norm)
+        .max(MIN_START_CV2 * mean_norm * mean_norm)
+        .min(MAX_START_CV2 * mean_norm * mean_norm);
+    let cv2 = var_norm / (mean_norm * mean_norm);
     let mu0 = sum_lnx / uncensored_w;
     let sigma0 = (sum_lnx2 / uncensored_w - mu0 * mu0)
         .max(MIN_START_LOG_VARIANCE)
@@ -519,7 +529,7 @@ pub fn fit_severity_mle(
             // p = (ln alpha, ln(theta / alpha) - ln m): the second coordinate is the scale of
             // the exponential limit (alpha -> inf, theta / alpha fixed), so the objective stays
             // well conditioned for light-tailed samples and is invariant to rescaling the data.
-            let cv2 = var_x / (mean_x * mean_x);
+            // cv2 is already scale-normalized above (var_norm / mean_norm^2).
             let alpha0 = if cv2 > LOMAX_MOM_MIN_CV2 {
                 2.0 * cv2 / (cv2 - 1.0)
             } else {
@@ -543,7 +553,7 @@ pub fn fit_severity_mle(
         SeverityFamily::Gamma => {
             // p = (ln shape, ln(shape * scale) - ln m): the mean coordinate is nearly
             // orthogonal to the shape (exactly so for uncensored data) and scale-equivariant.
-            let shape0 = mean_x * mean_x / var_x;
+            let shape0 = (1.0 / cv2).clamp(1.0 / MAX_START_CV2, 1.0 / MIN_START_CV2);
             let unpack = |p: [f64; 2]| {
                 let shape = p[0].exp();
                 SeverityDistribution::Gamma {

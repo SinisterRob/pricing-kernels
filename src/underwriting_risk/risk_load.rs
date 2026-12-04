@@ -283,11 +283,16 @@ pub fn kreps_marginal_risk_load(
         ));
     }
 
-    let var_after = (portfolio_std_dev * portfolio_std_dev
-        + contract_variance
-        + 2.0 * covariance_with_portfolio)
-        .max(0.0);
-    let sd_after = var_after.sqrt();
+    let contract_sd = contract_variance.sqrt();
+    let scale = portfolio_std_dev.max(contract_sd);
+    let sd_after = if scale > 0.0 {
+        let sp = portfolio_std_dev / scale;
+        let sc = contract_sd / scale;
+        let scaled_cov = (covariance_with_portfolio / scale) / scale;
+        scale * (sp * sp + sc * sc + 2.0 * scaled_cov).max(0.0).sqrt()
+    } else {
+        0.0
+    };
     let marginal_surplus = capital_multiplier_z * (sd_after - portfolio_std_dev);
     let load_factor = cost_of_capital_y / (1.0 + cost_of_capital_y);
     let risk_load = load_factor * marginal_surplus;
@@ -298,6 +303,17 @@ pub fn kreps_marginal_risk_load(
     } else {
         risk_load
     };
+    let risk_adjusted_price = contract_mean + risk_load;
+    if !sd_after.is_finite()
+        || !marginal_surplus.is_finite()
+        || !risk_load.is_finite()
+        || !linearized.is_finite()
+        || !risk_adjusted_price.is_finite()
+    {
+        return Err(PricingError::OutOfBounds(
+            "Kreps marginal risk load overflowed floating-point range",
+        ));
+    }
 
     Ok(KrepsRiskLoadResult {
         portfolio_std_dev_before: portfolio_std_dev,
@@ -305,7 +321,7 @@ pub fn kreps_marginal_risk_load(
         marginal_surplus,
         risk_load,
         linearized_risk_load: linearized,
-        risk_adjusted_price: contract_mean + risk_load,
+        risk_adjusted_price,
     })
 }
 
