@@ -1,6 +1,6 @@
 [package]
 name = "pricing-kernels"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 rust-version = "1.97"
 authors = ["Robert Jurgens, FCAS <robertdjurgens@gmail.com>"]
@@ -36,6 +36,7 @@ default = []
 wasm = []
 
 [dependencies]
+actuarial-core = { version = "0.2", path = "../actuarial-core" }
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]

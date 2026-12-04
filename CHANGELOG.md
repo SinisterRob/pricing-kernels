@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-04
+
+### Changed
+- Delegated `linalg` (including L2 ridge-QR), `special`, and `layers::quadrature` (globally adaptive G7–K15) to [`actuarial-core`](https://crates.io/crates/actuarial-core) (`0.2`), eliminating ~1,441 LOC of duplicated math while keeping full API compatibility.
+- Inherited `< 1e-15` `digamma` precision (recurrence shift `x < 12` + `1/132` Bernoulli term) from `actuarial-core`.
+
 ### Added
 - **`underwriting_risk::sample_var_index`**: exposes the zero-based sorted-sample order-statistic index used by `sample_var` for callers that already hold sorted draws.
 

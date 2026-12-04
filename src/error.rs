@@ -38,6 +38,41 @@ impl fmt::Display for PricingError {
 
 impl std::error::Error for PricingError {}
 
+impl From<actuarial_core::CoreError> for PricingError {
+    fn from(err: actuarial_core::CoreError) -> Self {
+        match err {
+            actuarial_core::CoreError::DivideByZero(msg) => Self::InvalidParameter(msg),
+            actuarial_core::CoreError::InvalidIterations => {
+                Self::InvalidParameter("invalid iteration or sample count")
+            }
+            actuarial_core::CoreError::InvalidParameter(msg) => {
+                if msg.contains("singular")
+                    || msg.contains("rank-deficient")
+                    || msg.contains("positive-definite")
+                    || msg.contains("not SPD")
+                {
+                    Self::SingularMatrix(msg)
+                } else {
+                    Self::InvalidParameter(msg)
+                }
+            }
+            actuarial_core::CoreError::InvalidProbability { .. } => {
+                Self::OutOfBounds("probability must lie in [0, 1]")
+            }
+            actuarial_core::CoreError::Negative => {
+                Self::InvalidParameter("negative value where non-negative required")
+            }
+            actuarial_core::CoreError::NonConvergence(msg) => Self::NonConvergence(msg),
+            actuarial_core::CoreError::NonPositive(msg) => Self::NonPositiveValue(msg),
+            actuarial_core::CoreError::NotFinite => Self::InvalidParameter("non-finite value"),
+            actuarial_core::CoreError::ShapeMismatch => {
+                Self::DimensionMismatch("input dimensions do not match")
+            }
+            _ => Self::InvalidParameter("actuarial-core error"),
+        }
+    }
+}
+
 /// Convenience result alias using [`PricingError`].
 pub type Result<T> = core::result::Result<T, PricingError>;
 
