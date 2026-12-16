@@ -4,34 +4,28 @@
 
 use crate::error::PricingError;
 use crate::special::{gamma_p, gamma_q, ln_gamma, log_normal_survival, normal_cdf_exact};
+use actuarial_core::severity::SeverityDistribution as CoreSeverity;
 use serde::{Deserialize, Serialize};
 
-/// Continuous density `f_G(x)` for `Gamma(shape, scale)` at `x > 0`.
-#[inline]
-fn gamma_pdf_raw(shape: f64, scale: f64, x: f64) -> f64 {
-    if !(x > 0.0) {
-        return 0.0;
-    }
-    ((shape - 1.0) * x.ln() - x / scale - shape * scale.ln() - ln_gamma(shape)).exp()
-}
-
-/// Continuity-enforced body weight `w = P(X <= splice)` for `SplicedGammaPareto`.
-#[inline]
-pub(crate) fn spliced_body_weight(
+/// Return the body mass, tail mass and unscaled Gamma CDF at the splice.
+/// Compute both masses directly. The larger can round to one.
+pub(crate) fn splice_weights(
     shape: f64,
     scale: f64,
     splice: f64,
     tail_alpha: f64,
-) -> (f64, f64) {
-    let f_u = gamma_p(shape, splice / scale);
-    let pdf_u = gamma_pdf_raw(shape, scale, splice);
-    let denom = tail_alpha * f_u + splice * pdf_u;
-    let w = if denom > 0.0 && denom.is_finite() {
-        (tail_alpha * f_u / denom).clamp(0.0, 1.0)
+) -> (f64, f64, f64) {
+    let z = splice / scale;
+    let f_u = gamma_p(shape, z);
+    let body = tail_alpha * f_u;
+    // u f(u) is dimensionless. Avoid forming a very small or large density.
+    let tail = (shape * z.ln() - z - ln_gamma(shape)).exp();
+    let denom = body + tail;
+    if denom > 0.0 && denom.is_finite() {
+        (body / denom, tail / denom, f_u)
     } else {
-        1.0
-    };
-    (w, f_u)
+        (1.0, 0.0, f_u)
+    }
 }
 
 /// Continuous parametric severity distributions for commercial liability, auto, and property pricing.
@@ -137,8 +131,18 @@ impl SeverityDistribution {
                 "mean and cv must be finite and strictly positive",
             ));
         }
-        let sigma2 = (cv * cv).ln_1p();
-        let sigma = sigma2.sqrt();
+        // For extreme CVs the square can overflow or underflow even though
+        // both lognormal parameters are representable.
+        let sigma2 = if cv > f64::MAX.sqrt() {
+            2.0 * cv.ln()
+        } else {
+            (cv * cv).ln_1p()
+        };
+        let sigma = if cv < f64::MIN_POSITIVE.sqrt() {
+            cv
+        } else {
+            sigma2.sqrt()
+        };
         let mu = mean.ln() - 0.5 * sigma2;
         Ok(Self::Lognormal { mu, sigma })
     }
@@ -150,8 +154,13 @@ impl SeverityDistribution {
                 "mean and cv must be finite and strictly positive",
             ));
         }
-        let shape = 1.0 / (cv * cv);
+        let shape = cv.recip().powi(2);
         let scale = mean / shape;
+        if !shape.is_finite() || shape == 0.0 || !scale.is_finite() || scale == 0.0 {
+            return Err(PricingError::OutOfBounds(
+                "Gamma parameters outside floating-point range",
+            ));
+        }
         Ok(Self::Gamma { shape, scale })
     }
 
@@ -177,13 +186,13 @@ impl SeverityDistribution {
                 "SplicedGammaPareto requires finite mean > 0, shape > 0, splice_ratio > 0, tail_alpha > 1",
             ));
         }
-        let (w, f_u) = spliced_body_weight(shape, 1.0, splice_ratio, tail_alpha);
+        let (w, tail_weight, f_u) = splice_weights(shape, 1.0, splice_ratio, tail_alpha);
         let body_unit = if f_u > 0.0 {
             (w / f_u) * shape * gamma_p(shape + 1.0, splice_ratio)
         } else {
             0.0
         };
-        let tail_unit = (1.0 - w) * tail_alpha * splice_ratio / (tail_alpha - 1.0);
+        let tail_unit = tail_weight * tail_alpha * splice_ratio / (tail_alpha - 1.0);
         let unit_mean = body_unit + tail_unit;
         if !(unit_mean > 0.0) || !unit_mean.is_finite() {
             return Err(PricingError::InvalidParameter(
@@ -192,6 +201,11 @@ impl SeverityDistribution {
         }
         let scale = mean / unit_mean;
         let splice = splice_ratio * scale;
+        if !scale.is_finite() || scale == 0.0 || !splice.is_finite() || splice == 0.0 {
+            return Err(PricingError::OutOfBounds(
+                "spliced severity parameters outside floating-point range",
+            ));
+        }
         Ok(Self::SplicedGammaPareto {
             shape,
             scale,
@@ -332,15 +346,20 @@ impl SeverityDistribution {
                 splice,
                 tail_alpha,
             } => {
-                let (w, f_u) = spliced_body_weight(*shape, *scale, *splice, *tail_alpha);
+                let (w, tail_weight, f_u) = splice_weights(*shape, *scale, *splice, *tail_alpha);
                 if x <= *splice {
                     if f_u > 0.0 {
-                        1.0 - w * gamma_p(*shape, x / scale) / f_u
+                        let remaining = if f_u > 0.5 {
+                            gamma_q(*shape, x / scale) - gamma_q(*shape, splice / scale)
+                        } else {
+                            f_u - gamma_p(*shape, x / scale)
+                        };
+                        tail_weight + w * (remaining.max(0.0) / f_u)
                     } else {
                         1.0
                     }
                 } else {
-                    (1.0 - w) * (splice / x).powf(*tail_alpha)
+                    tail_weight * (splice / x).powf(*tail_alpha)
                 }
             }
         };
@@ -385,13 +404,14 @@ impl SeverityDistribution {
                 tail_alpha,
             } => {
                 if *tail_alpha > 1.0 {
-                    let (w, f_u) = spliced_body_weight(*shape, *scale, *splice, *tail_alpha);
+                    let (w, tail_weight, f_u) =
+                        splice_weights(*shape, *scale, *splice, *tail_alpha);
                     let body = if f_u > 0.0 {
                         (w / f_u) * shape * scale * gamma_p(shape + 1.0, splice / scale)
                     } else {
                         0.0
                     };
-                    let tail = (1.0 - w) * tail_alpha * splice / (tail_alpha - 1.0);
+                    let tail = tail_weight * tail_alpha * splice / (tail_alpha - 1.0);
                     Some(body + tail)
                 } else {
                     None
@@ -489,7 +509,7 @@ impl SeverityDistribution {
                 splice,
                 tail_alpha,
             } => {
-                let (w, f_u) = spliced_body_weight(*shape, *scale, *splice, *tail_alpha);
+                let (w, tail_weight, f_u) = splice_weights(*shape, *scale, *splice, *tail_alpha);
                 if limit <= *splice {
                     let z = limit / scale;
                     let body = if f_u > 0.0 {
@@ -498,7 +518,7 @@ impl SeverityDistribution {
                         0.0
                     };
                     let surv_part = if f_u > 0.0 {
-                        limit * (1.0 - w * gamma_p(*shape, z) / f_u)
+                        limit * (tail_weight + w * (1.0 - gamma_p(*shape, z) / f_u))
                     } else {
                         limit
                     };
@@ -506,15 +526,15 @@ impl SeverityDistribution {
                 } else {
                     let zu = splice / scale;
                     let lev_u = if f_u > 0.0 {
-                        (w / f_u) * shape * scale * gamma_p(shape + 1.0, zu) + (1.0 - w) * splice
+                        (w / f_u) * shape * scale * gamma_p(shape + 1.0, zu) + tail_weight * splice
                     } else {
                         *splice
                     };
                     let tail_excess = if (tail_alpha - 1.0).abs() <= 1e-10 {
-                        (1.0 - w) * splice * (limit / splice).ln()
+                        tail_weight * splice * (limit / splice).ln()
                     } else {
                         let excess_term = -(((tail_alpha - 1.0) * (splice / limit).ln()).exp_m1());
-                        (1.0 - w) * (splice / (tail_alpha - 1.0)) * excess_term
+                        tail_weight * (splice / (tail_alpha - 1.0)) * excess_term
                     };
                     lev_u + tail_excess
                 }
@@ -563,13 +583,131 @@ impl SeverityDistribution {
         Ok((lev_d / lev_l).clamp(0.0, 1.0))
     }
 
-    /// Calculate excess ratio `R(retention) = E[(X - retention)_+] / E[X] = 1 - E[X ∧ retention] / E[X]`.
+    fn resolved_layer(&self, a: f64, width: f64) -> Option<f64> {
+        if width < a * 1e-5 {
+            return None;
+        }
+        let top = self.limited_expected_value(a + width).ok()?;
+        let loss = top - self.limited_expected_value(a).ok()?;
+        (loss > 0.01 * top && loss <= width).then_some(loss)
+    }
+
+    // Integrate survival directly to retain small tail losses. None means an
+    // unlimited layer. Pricing validates its own parameters before conversion.
+    fn tail_loss(&self, a: f64, limit: Option<f64>) -> Result<f64, PricingError> {
+        let integrate = |dist: CoreSeverity| match limit {
+            Some(l) => dist.layer_expected_loss(a, l),
+            None => dist.excess_expected_value(a),
+        };
+        let loss = match *self {
+            Self::Lognormal { mu, sigma } => integrate(CoreSeverity::lognormal(mu, sigma))?,
+            Self::Lomax { alpha, theta } => integrate(CoreSeverity::pareto(alpha, theta))?,
+            Self::SingleParameterPareto { alpha, x_m } => {
+                integrate(CoreSeverity::single_parameter_pareto(alpha, x_m))?
+            }
+            Self::GeneralizedPareto { xi, beta } => integrate(CoreSeverity::gpd(xi, beta))?,
+            Self::Gamma { shape, scale } => {
+                // Use the analytic LEVs only when subtraction loses at most
+                // about two decimal digits. Resolve thin layers in local units.
+                if let Some(width) = limit {
+                    if width < a * 1e-5 {
+                        return super::quadrature::integrate_finite(
+                            |t| gamma_q(shape, (a + t) / scale),
+                            0.0,
+                            width,
+                            &[],
+                            0.0,
+                        );
+                    }
+                    if a < shape * scale {
+                        if let Some(loss) = self.resolved_layer(a, width) {
+                            return Ok(loss);
+                        }
+                    } else {
+                        // In the upper tail, subtract excess means instead of
+                        // nearly equal LEVs. Bound cancellation in all four terms.
+                        let b = a + width;
+                        let positive = shape * scale * gamma_q(shape + 1.0, a / scale)
+                            + b * gamma_q(shape, b / scale);
+                        let negative = a * gamma_q(shape, a / scale)
+                            + shape * scale * gamma_q(shape + 1.0, b / scale);
+                        let loss = positive - negative;
+                        if loss > 0.01 * positive && loss <= width {
+                            return Ok(loss);
+                        }
+                    }
+                }
+                integrate(CoreSeverity::gamma(shape, scale))?
+            }
+            Self::Exponential { lambda } => {
+                // Retain the rate parameter even when its reciprocal overflows.
+                let covered = limit.map_or(1.0, |l| -(-lambda * l).exp_m1());
+                (-lambda * a).exp() * (covered / lambda)
+            }
+            Self::MixedExponential {
+                ref weights,
+                ref means,
+            } => {
+                // Borrow the mixture without cloning both vectors per layer.
+                let mut sum = 0.0;
+                for (&w, &mean) in weights.iter().zip(means) {
+                    sum += w * integrate(CoreSeverity::exponential(mean))?;
+                }
+                sum
+            }
+            Self::SplicedGammaPareto {
+                shape,
+                scale,
+                splice,
+                tail_alpha,
+            } => {
+                let tail_weight = || splice_weights(shape, scale, splice, tail_alpha).1;
+                let pareto = CoreSeverity::single_parameter_pareto(tail_alpha, splice);
+                if a >= splice {
+                    tail_weight() * integrate(pareto)?
+                } else {
+                    let gap = splice - a;
+                    let width = limit.map_or(gap, |l| l.min(gap));
+                    let body = if let Some(loss) = self.resolved_layer(a, width) {
+                        loss
+                    } else {
+                        // Integrating in offsets retains the requested width even
+                        // when a + width rounds back to a.
+                        super::quadrature::integrate_finite(
+                            |t| self.survival(a + t).unwrap_or(f64::NAN),
+                            0.0,
+                            width,
+                            &[scale - a, shape * scale - a],
+                            0.0,
+                        )?
+                    };
+                    let tail = match limit {
+                        Some(l) if l <= gap => return Ok(body.clamp(0.0, l)),
+                        Some(l) => pareto.layer_expected_loss(splice, l - gap)?,
+                        None => pareto.excess_expected_value(splice)?,
+                    };
+                    body + tail_weight() * tail
+                }
+            }
+        };
+        if !loss.is_finite() {
+            return Err(PricingError::OutOfBounds("non-finite layer loss"));
+        }
+        Ok(loss.clamp(0.0, limit.unwrap_or(f64::MAX)))
+    }
+
+    /// Calculate excess ratio `R(retention) = E[(X - retention)_+] / E[X]`.
     pub fn excess_ratio(&self, retention: f64) -> Result<f64, PricingError> {
         let mean = self.unbounded_mean()?.filter(|m| m.is_finite()).ok_or(
             PricingError::InvalidParameter("excess ratio requires a finite unbounded mean"),
         )?;
-        let lev = self.limited_expected_value(retention)?;
-        let ratio = (mean - lev) / mean;
+        if !retention.is_finite() {
+            return Err(PricingError::InvalidParameter("limit must be finite"));
+        }
+        if retention < 0.0 {
+            return Err(PricingError::NonPositiveValue("limit cannot be negative"));
+        }
+        let ratio = self.tail_loss(retention, None)? / mean;
         if !ratio.is_finite() {
             return Err(PricingError::OutOfBounds("excess ratio became non-finite"));
         }
@@ -631,9 +769,13 @@ impl CommercialLayer {
         severity: &SeverityDistribution,
     ) -> Result<f64, PricingError> {
         self.validate()?;
-        let lev_top = severity.limited_expected_value(self.attachment + self.limit)?;
-        let lev_bot = severity.limited_expected_value(self.attachment)?;
-        Ok(self.participation * (lev_top - lev_bot).max(0.0))
+        severity.validate()?;
+        let loss = if self.attachment == 0.0 {
+            severity.limited_expected_value(self.limit)?
+        } else {
+            severity.tail_loss(self.attachment, Some(self.limit))?
+        };
+        Ok(self.participation * loss)
     }
 
     /// Evaluates actual loss payout of this layer given a gross occurrence loss `X`:

@@ -94,9 +94,9 @@ impl TrendModel {
 
         let slope = s_ty / s_tt;
         let annual_rate = slope.exp_m1();
-        if !annual_rate.is_finite() {
+        if !annual_rate.is_finite() || annual_rate <= -1.0 {
             return Err(PricingError::OutOfBounds(
-                "fitted annual trend rate overflowed floating-point range",
+                "fitted annual trend rate cannot be represented above -1",
             ));
         }
 
@@ -156,11 +156,14 @@ impl TwoStepTrendModel {
                 "trend periods must be finite",
             ));
         }
-        let factor = (1.0 + self.historical_rate).powf(historical_years)
-            * (1.0 + self.prospective_rate).powf(prospective_years);
-        if !factor.is_finite() {
+        // Combine the log factors before exponentiating so opposing trends
+        // can cancel even when the individual powers overflow or underflow.
+        let factor = (historical_years * self.historical_rate.ln_1p()
+            + prospective_years * self.prospective_rate.ln_1p())
+        .exp();
+        if !factor.is_finite() || factor == 0.0 {
             return Err(PricingError::OutOfBounds(
-                "two-step trend factor overflowed floating-point range",
+                "two-step trend factor outside floating-point range",
             ));
         }
         Ok(factor)
@@ -178,6 +181,12 @@ impl TwoStepTrendModel {
                 "historic_val must be finite",
             ));
         }
-        Ok(historic_val * self.compound_factor(historical_years, prospective_years)?)
+        let value = historic_val * self.compound_factor(historical_years, prospective_years)?;
+        if !value.is_finite() || (value == 0.0 && historic_val != 0.0) {
+            return Err(PricingError::OutOfBounds(
+                "trended value outside floating-point range",
+            ));
+        }
+        Ok(value)
     }
 }

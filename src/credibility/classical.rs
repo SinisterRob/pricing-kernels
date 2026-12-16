@@ -14,13 +14,7 @@ fn validate_z_and_tolerance(z_score: f64, tolerance: f64) -> Result<f64, Pricing
             "tolerance must be finite and strictly positive",
         ));
     }
-    let n0 = (z_score / tolerance).powi(2);
-    if !n0.is_finite() {
-        return Err(PricingError::OutOfBounds(
-            "full credibility standard overflowed floating-point range",
-        ));
-    }
-    Ok(n0)
+    Ok(z_score / tolerance)
 }
 
 fn validate_cv(cv_severity: f64) -> Result<f64, PricingError> {
@@ -41,6 +35,20 @@ pub struct ClassicalCredibility {
 }
 
 impl ClassicalCredibility {
+    // Apply the severity adjustment before squaring. A squared CV can
+    // overflow even when the final standard is representable.
+    fn from_root(root: f64) -> Result<Self, PricingError> {
+        let standard = root * root;
+        if !standard.is_finite() || standard == 0.0 {
+            return Err(PricingError::OutOfBounds(
+                "full credibility standard outside floating-point range",
+            ));
+        }
+        Ok(Self {
+            full_credibility_standard: standard,
+        })
+    }
+
     /// Claim-count (frequency) standard for Poisson frequency given two-sided normal quantile
     /// `z_score` (e.g. `1.645` for `p = 90%`) and tolerance `k` (e.g. `0.05`):
     /// `n_0 = (z_score / tolerance)^2` claims.
@@ -51,9 +59,7 @@ impl ClassicalCredibility {
         z_score: f64,
         tolerance: f64,
     ) -> Result<Self, PricingError> {
-        Ok(Self {
-            full_credibility_standard: validate_z_and_tolerance(z_score, tolerance)?,
-        })
+        Self::from_root(validate_z_and_tolerance(z_score, tolerance)?)
     }
 
     /// Pure-premium (aggregate loss) standard in **expected claims** under Poisson frequency
@@ -64,11 +70,9 @@ impl ClassicalCredibility {
         tolerance: f64,
         cv_severity: f64,
     ) -> Result<Self, PricingError> {
-        let n0 = validate_z_and_tolerance(z_score, tolerance)?;
+        let root = validate_z_and_tolerance(z_score, tolerance)?;
         let cv = validate_cv(cv_severity)?;
-        Ok(Self {
-            full_credibility_standard: n0 * (1.0 + cv * cv),
-        })
+        Self::from_root(root * cv.hypot(1.0))
     }
 
     /// Severity standard in **claims** (Mahler & Dean (2001)): `n_S = n_0 * CV_S^2`.
@@ -79,16 +83,14 @@ impl ClassicalCredibility {
         tolerance: f64,
         cv_severity: f64,
     ) -> Result<Self, PricingError> {
-        let n0 = validate_z_and_tolerance(z_score, tolerance)?;
+        let root = validate_z_and_tolerance(z_score, tolerance)?;
         let cv = validate_cv(cv_severity)?;
         if !(cv > 0.0) {
             return Err(PricingError::InvalidParameter(
                 "severity standard requires a strictly positive severity CV",
             ));
         }
-        Ok(Self {
-            full_credibility_standard: n0 * cv * cv,
-        })
+        Self::from_root(root * cv)
     }
 
     /// Default 1,082.41 claim standard (90% probability within +/- 5% error under Poisson).
@@ -120,7 +122,13 @@ impl ClassicalCredibility {
         Ok(if observed_volume >= self.full_credibility_standard {
             1.0
         } else {
-            (observed_volume / self.full_credibility_standard).sqrt()
+            let ratio = observed_volume / self.full_credibility_standard;
+            if ratio < f64::MIN_POSITIVE {
+                // Dividing first can lose all precision in the subnormal range.
+                observed_volume.sqrt() / self.full_credibility_standard.sqrt()
+            } else {
+                ratio.sqrt()
+            }
         })
     }
 

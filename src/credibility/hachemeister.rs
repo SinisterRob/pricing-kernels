@@ -20,6 +20,7 @@
 //! `beta_0 + beta_1 t` are invariant (up to floating-point rounding) to any shift of the
 //! time origin.
 
+use super::buhlmann_straub::exposure_contrasts;
 use crate::error::PricingError;
 use serde::{Deserialize, Serialize};
 
@@ -141,6 +142,12 @@ fn project_psd_2x2(a: f64, b: f64, d: f64) -> [f64; 4] {
     [l1 * vx * vx, l1 * vx * vy, l1 * vx * vy, l1 * vy * vy]
 }
 
+struct CentredFit {
+    exposure: f64,
+    inv: [f64; 4],
+    beta: [f64; 2],
+}
+
 /// Estimate Hachemeister (1975) linear regression credibility across `K >= 2` risk groups.
 ///
 /// Each group `i` provides matching slices `(times[i], values[i], weights[i])` with at least
@@ -190,20 +197,17 @@ pub fn hachemeister_credibility(
     }
 
     // Pass 1: validate inputs and compute the exposure-weighted collective time centre.
+    let panels = groups_times.iter().zip(groups_values).zip(groups_weights);
     let mut sum_w = 0.0;
     let mut sum_wt = 0.0;
-    for i in 0..k {
-        let ts = groups_times[i];
-        let ys = groups_values[i];
-        let ws = groups_weights[i];
+    for ((&ts, &ys), &ws) in panels.clone() {
         let n = ts.len();
         if n < 2 || ys.len() != n || ws.len() != n {
             return Err(PricingError::DimensionMismatch(
                 "each group must have matching slices with at least 2 observations",
             ));
         }
-        for j in 0..n {
-            let (t, y, w) = (ts[j], ys[j], ws[j]);
+        for ((&t, &y), &w) in ts.iter().zip(ys).zip(ws) {
             if !t.is_finite() || !y.is_finite() || !w.is_finite() || !(w > 0.0) {
                 return Err(PricingError::InvalidParameter(
                     "times, values must be finite and weights must be finite and positive",
@@ -214,23 +218,18 @@ pub fn hachemeister_credibility(
         }
     }
     let time_centre = sum_wt / sum_w;
-    if !time_centre.is_finite() {
+    if !sum_w.is_finite() || !time_centre.is_finite() {
         return Err(PricingError::InvalidParameter(
             "Hachemeister collective time centre is not finite",
         ));
     }
 
     // Pass 2: everything below is in centred coordinates t_c = t - time_centre.
-    let mut xtwx_list = Vec::with_capacity(k);
-    let mut xtwx_inv_list = Vec::with_capacity(k);
-    let mut wls_betas = Vec::with_capacity(k);
+    let mut fits = Vec::with_capacity(k);
     let mut total_sse = 0.0;
     let mut total_df = 0usize;
 
-    for i in 0..k {
-        let ts = groups_times[i];
-        let ys = groups_values[i];
-        let ws = groups_weights[i];
+    for ((&ts, &ys), &ws) in panels {
         let n = ts.len();
 
         let mut s00 = 0.0;
@@ -239,10 +238,9 @@ pub fn hachemeister_credibility(
         let mut r0 = 0.0;
         let mut r1 = 0.0;
 
-        for j in 0..n {
-            let t = ts[j] - time_centre;
-            let y = ys[j];
-            let w = ws[j];
+        let observations = ts.iter().zip(ys).zip(ws);
+        for ((&time, &y), &w) in observations.clone() {
+            let t = time - time_centre;
             s00 += w;
             s01 += w * t;
             s11 += w * t * t;
@@ -254,14 +252,16 @@ pub fn hachemeister_credibility(
         let inv = invert_2x2(xtwx)?;
         let beta = mat_vec_2x2(inv, [r0, r1]);
 
-        for j in 0..n {
-            let resid = ys[j] - (beta[0] + beta[1] * (ts[j] - time_centre));
-            total_sse += ws[j] * resid * resid;
+        for ((&time, &y), &w) in observations {
+            let resid = y - (beta[0] + beta[1] * (time - time_centre));
+            total_sse += w * resid * resid;
         }
         total_df += n.saturating_sub(2);
-        xtwx_list.push(xtwx);
-        xtwx_inv_list.push(inv);
-        wls_betas.push(beta);
+        fits.push(CentredFit {
+            exposure: s00,
+            inv,
+            beta,
+        });
     }
 
     if total_df == 0 {
@@ -270,7 +270,12 @@ pub fn hachemeister_credibility(
         ));
     }
 
-    let epv = (total_sse / (total_df as f64)).max(0.0);
+    if !total_sse.is_finite() {
+        return Err(PricingError::OutOfBounds(
+            "Hachemeister residual sum of squares overflowed",
+        ));
+    }
+    let epv = total_sse / (total_df as f64);
 
     // Unbiased VHM covariance matrix estimator for arbitrary per-group designs.
     //
@@ -281,61 +286,46 @@ pub fn hachemeister_credibility(
     //     = c * A + s^2 * sum_i w_i (1 - a_i) V_i,     c = w * (1 - sum_i a_i^2),
     // so A_hat = (S_w - s_hat^2 * sum_i w_i (1 - a_i) V_i) / c is unbiased for any designs
     // (it reduces exactly to the scalar Bühlmann-Straub VHM estimator for X_i = 1).
-    let total_exposure: f64 = xtwx_list.iter().map(|m| m[0]).sum();
+    let exposures = fits.iter().map(|fit| fit.exposure);
+    let total_exposure: f64 = exposures.clone().sum();
     let mut beta_bar = [0.0; 2];
-    let mut sum_rel_sq = 0.0;
-    for i in 0..k {
-        let a_i = xtwx_list[i][0] / total_exposure;
-        beta_bar[0] += a_i * wls_betas[i][0];
-        beta_bar[1] += a_i * wls_betas[i][1];
-        sum_rel_sq += a_i * a_i;
+    for fit in &fits {
+        let a_i = fit.exposure / total_exposure;
+        beta_bar[0] += a_i * fit.beta[0];
+        beta_bar[1] += a_i * fit.beta[1];
     }
-    let c = total_exposure * (1.0 - sum_rel_sq);
+    let mut c = 0.0;
+    let contrasts = exposure_contrasts(exposures, total_exposure);
+    let mut scatter = [0.0; 3];
+    let mut v_bar = [0.0; 3];
+    for (fit, f) in fits.iter().zip(contrasts) {
+        let w_i = fit.exposure;
+        c += f;
+        let d0 = fit.beta[0] - beta_bar[0];
+        let d1 = fit.beta[1] - beta_bar[1];
+        scatter[0] += w_i * d0 * d0;
+        scatter[1] += w_i * d0 * d1;
+        scatter[2] += w_i * d1 * d1;
+        let inv = fit.inv;
+        v_bar[0] += f * inv[0];
+        v_bar[1] += f * f64::midpoint(inv[1], inv[2]);
+        v_bar[2] += f * inv[3];
+    }
     if !c.is_finite() || !(c > 0.0) {
         return Err(PricingError::InvalidParameter(
             "Hachemeister VHM normalizer is non-positive; group exposures are degenerate",
         ));
     }
-    let mut scatter = [0.0; 3];
-    let mut v_bar = [0.0; 3];
-    for i in 0..k {
-        let w_i = xtwx_list[i][0];
-        let a_i = w_i / total_exposure;
-        let d0 = wls_betas[i][0] - beta_bar[0];
-        let d1 = wls_betas[i][1] - beta_bar[1];
-        scatter[0] += w_i * d0 * d0;
-        scatter[1] += w_i * d0 * d1;
-        scatter[2] += w_i * d1 * d1;
-        let inv = xtwx_inv_list[i];
-        let f = w_i * (1.0 - a_i);
-        v_bar[0] += f * inv[0];
-        v_bar[1] += f * f64::midpoint(inv[1], inv[2]);
-        v_bar[2] += f * inv[3];
-    }
     let a00 = (scatter[0] - epv * v_bar[0]) / c;
     let a01 = (scatter[1] - epv * v_bar[1]) / c;
     let a11 = (scatter[2] - epv * v_bar[2]) / c;
-    let vhm = project_psd_2x2(a00, a01, a11);
-
-    let vhm_is_zero = vhm.iter().all(|&v| v == 0.0);
-    let mut z_mats = Vec::with_capacity(k);
-    for i in 0..k {
-        let z_mat = if epv == 0.0 {
-            [1.0, 0.0, 0.0, 1.0]
-        } else if vhm_is_zero {
-            [0.0, 0.0, 0.0, 0.0]
-        } else {
-            let cov_total = [
-                vhm[0] + epv * xtwx_inv_list[i][0],
-                vhm[1] + epv * xtwx_inv_list[i][1],
-                vhm[2] + epv * xtwx_inv_list[i][2],
-                vhm[3] + epv * xtwx_inv_list[i][3],
-            ];
-            let inv_total = invert_2x2(cov_total)?;
-            mat_mul_2x2(vhm, inv_total)
-        };
-        z_mats.push(z_mat);
+    if ![a00, a01, a11].iter().all(|v| v.is_finite()) {
+        return Err(PricingError::OutOfBounds(
+            "Hachemeister covariance is not finite",
+        ));
     }
+    let vhm = project_psd_2x2(a00, a01, a11);
+    let mut z_mats = Vec::with_capacity(k);
 
     // Collective prior: GLS estimator of the common mean of beta_i ~ (b, A + s^2 V_i),
     //   b = (sum_i Omega_i^-1)^-1 sum_i Omega_i^-1 beta_i,   Omega_i = A + s^2 V_i.
@@ -346,26 +336,29 @@ pub fn hachemeister_credibility(
         // Z_i = I for every group: (sum Z_i)^-1 sum Z_i beta_i is the unweighted mean.
         let inv_k = 1.0 / (k as f64);
         let mut mean = [0.0; 2];
-        for beta in &wls_betas {
-            mean[0] += inv_k * beta[0];
-            mean[1] += inv_k * beta[1];
+        for fit in &fits {
+            z_mats.push([1.0, 0.0, 0.0, 1.0]);
+            mean[0] += inv_k * fit.beta[0];
+            mean[1] += inv_k * fit.beta[1];
         }
         mean
     } else {
         let mut sum_prec = [0.0; 4];
         let mut sum_prec_b = [0.0; 2];
-        for i in 0..k {
+        for fit in &fits {
             let omega = [
-                vhm[0] + epv * xtwx_inv_list[i][0],
-                vhm[1] + epv * xtwx_inv_list[i][1],
-                vhm[2] + epv * xtwx_inv_list[i][2],
-                vhm[3] + epv * xtwx_inv_list[i][3],
+                vhm[0] + epv * fit.inv[0],
+                vhm[1] + epv * fit.inv[1],
+                vhm[2] + epv * fit.inv[2],
+                vhm[3] + epv * fit.inv[3],
             ];
             let prec = invert_2x2(omega)?;
-            for idx in 0..4 {
-                sum_prec[idx] += prec[idx];
+            // The same precision matrix determines both the prior and Z_i.
+            z_mats.push(mat_mul_2x2(vhm, prec));
+            for (sum, value) in sum_prec.iter_mut().zip(prec) {
+                *sum += value;
             }
-            let pb = mat_vec_2x2(prec, wls_betas[i]);
+            let pb = mat_vec_2x2(prec, fit.beta);
             sum_prec_b[0] += pb[0];
             sum_prec_b[1] += pb[1];
         }
@@ -375,28 +368,56 @@ pub fn hachemeister_credibility(
     // Map centred-coordinate results back to the user's original time coordinates.
     let (t_mat, t_inv, t_tr) = origin_transform(time_centre);
     let mut groups = Vec::with_capacity(k);
-    for i in 0..k {
-        let z_mat = z_mats[i];
-        let diff = [
-            wls_betas[i][0] - collective_beta[0],
-            wls_betas[i][1] - collective_beta[1],
-        ];
-        let adj = mat_vec_2x2(z_mat, diff);
-        let cred_beta = [collective_beta[0] + adj[0], collective_beta[1] + adj[1]];
+    for (fit, z_mat) in fits.iter().zip(z_mats) {
+        let cred_beta = if epv == 0.0 {
+            // Z = I. Subtracting a much larger prior and adding it back can erase the fit.
+            fit.beta
+        } else {
+            let diff = [
+                fit.beta[0] - collective_beta[0],
+                fit.beta[1] - collective_beta[1],
+            ];
+            let adj = mat_vec_2x2(z_mat, diff);
+            [collective_beta[0] + adj[0], collective_beta[1] + adj[1]]
+        };
 
-        groups.push(HachemeisterGroupResult {
-            wls_beta: mat_vec_2x2(t_mat, wls_betas[i]),
+        let group = HachemeisterGroupResult {
+            wls_beta: mat_vec_2x2(t_mat, fit.beta),
             credibility_beta: mat_vec_2x2(t_mat, cred_beta),
             credibility_matrix: mat_mul_2x2(mat_mul_2x2(t_mat, z_mat), t_inv),
-        });
+        };
+        if !group
+            .wls_beta
+            .iter()
+            .chain(&group.credibility_beta)
+            .chain(&group.credibility_matrix)
+            .all(|v| v.is_finite())
+        {
+            return Err(PricingError::OutOfBounds(
+                "Hachemeister group estimates are not finite",
+            ));
+        }
+        groups.push(group);
     }
 
-    Ok(HachemeisterResult {
+    let result = HachemeisterResult {
         epv,
         time_centre,
         collective_beta: mat_vec_2x2(t_mat, collective_beta),
         vhm_matrix: mat_mul_2x2(mat_mul_2x2(t_mat, vhm), t_tr),
         vhm_matrix_raw: mat_mul_2x2(mat_mul_2x2(t_mat, [a00, a01, a01, a11]), t_tr),
         groups,
-    })
+    };
+    if !result
+        .collective_beta
+        .iter()
+        .chain(&result.vhm_matrix)
+        .chain(&result.vhm_matrix_raw)
+        .all(|v| v.is_finite())
+    {
+        return Err(PricingError::OutOfBounds(
+            "Hachemeister collective estimates are not finite",
+        ));
+    }
+    Ok(result)
 }

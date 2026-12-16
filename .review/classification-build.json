@@ -1,0 +1,38 @@
+{
+  "profile": "cargo build --lib --release --locked --offline -j 2",
+  "incremental": false,
+  "dependencies": "warm",
+  "hyperfine": "2.0.0",
+  "pairs": [
+    {
+      "first": "before",
+      "before": 7.214959548,
+      "after": 5.963519367
+    },
+    {
+      "first": "after",
+      "after": 6.894177356,
+      "before": 6.272052311
+    },
+    {
+      "first": "before",
+      "before": 6.149694314,
+      "after": 6.10052871
+    },
+    {
+      "first": "after",
+      "after": 6.935634843,
+      "before": 7.523171429
+    },
+    {
+      "first": "before",
+      "before": 6.930246905,
+      "after": 5.848818198
+    },
+    {
+      "first": "after",
+      "after": 6.279390542,
+      "before": 6.804587192
+    }
+  ]
+}

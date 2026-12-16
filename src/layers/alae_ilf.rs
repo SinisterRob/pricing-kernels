@@ -303,8 +303,8 @@ fn severity_pdf(severity: &SeverityDistribution, x: f64) -> f64 {
             splice,
             tail_alpha,
         } => {
-            let (w, f_u) =
-                crate::layers::ilf::spliced_body_weight(*shape, *scale, *splice, *tail_alpha);
+            let (w, tail_weight, f_u) =
+                crate::layers::ilf::splice_weights(*shape, *scale, *splice, *tail_alpha);
             if x <= *splice {
                 if f_u > 0.0 {
                     (w / f_u) * gamma_pdf(*shape, *scale, x)
@@ -312,7 +312,7 @@ fn severity_pdf(severity: &SeverityDistribution, x: f64) -> f64 {
                     0.0
                 }
             } else {
-                (1.0 - w) * (tail_alpha / x) * (splice / x).powf(*tail_alpha)
+                tail_weight * (tail_alpha / x) * (splice / x).powf(*tail_alpha)
             }
         }
     };
@@ -466,24 +466,7 @@ pub fn alae_loss_severity(
                 AlaePolicyTreatment::Included => {
                     // Analytic kink-split: solve x* + c (x*)^gamma = L (strictly increasing),
                     // then E[(X + A) ∧ L] = E[X; X <= x*] + c E[X^gamma; X <= x*] + L S(x*).
-                    let x_star = if c == 0.0 {
-                        limit
-                    } else {
-                        let mut lo = 0.0_f64;
-                        let mut hi = limit;
-                        for _ in 0..KINK_BISECTION_MAX_ITER {
-                            let mid = f64::midpoint(lo, hi);
-                            if mid + m_fn(mid) < limit {
-                                lo = mid;
-                            } else {
-                                hi = mid;
-                            }
-                            if (hi - lo) <= KINK_BISECTION_REL_TOL * hi {
-                                break;
-                            }
-                        }
-                        f64::midpoint(lo, hi)
-                    };
+                    let x_star = included_cutoff(limit, c, gamma);
                     let body_x = truncated_moment(severity, 1.0, x_star, false)?;
                     let body_a = if c == 0.0 {
                         0.0
@@ -573,6 +556,92 @@ pub fn alae_aware_ilf(
     })
 }
 
+// Invert x + c x^gamma at the policy limit.
+fn included_cutoff(limit: f64, c: f64, gamma: f64) -> f64 {
+    if c == 0.0 {
+        return limit;
+    }
+    let (mut lo, mut hi) = (0.0, limit);
+    for _ in 0..KINK_BISECTION_MAX_ITER {
+        let mid = f64::midpoint(lo, hi);
+        if mid + c * mid.powf(gamma) < limit {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+        if hi - lo <= KINK_BISECTION_REL_TOL * hi {
+            break;
+        }
+    }
+    lo.midpoint(hi)
+}
+
+// Derivative of the limited loss-and-expense expectation. For pro-rata
+// policies it is E[(1+A/X) 1{X>t}]. For included expenses it is P(X+A>t).
+fn layer_slope(
+    severity: &SeverityDistribution,
+    t: f64,
+    dependence: AlaeDependenceModel,
+    treatment: AlaePolicyTreatment,
+    anchors: &[f64],
+) -> Result<f64, PricingError> {
+    let survival = severity.survival(t)?;
+    let pro_rata = treatment == AlaePolicyTreatment::ProRata;
+    let (intercept, slope, sd) = match dependence {
+        AlaeDependenceModel::PowerLaw { c, gamma }
+        | AlaeDependenceModel::PowerLawLognormal { c, gamma, .. } => {
+            if c == 0.0 {
+                return Ok(survival);
+            }
+            if pro_rata {
+                return Ok(survival + c * truncated_moment(severity, gamma - 1.0, t, true)?);
+            }
+            let cv = match dependence {
+                AlaeDependenceModel::PowerLawLognormal { cv, .. } => cv,
+                _ => 0.0,
+            };
+            if cv == 0.0 {
+                return severity.survival(included_cutoff(t, c, gamma));
+            }
+            let (mu, sigma) = lognormal_from_mean_cv(c, cv);
+            (mu, gamma, sigma)
+        }
+        AlaeDependenceModel::BivariateLognormal {
+            mu_x,
+            sigma_x,
+            mu_a,
+            sigma_a,
+            rho,
+        } => {
+            let slope = rho * sigma_a / sigma_x;
+            if pro_rata {
+                let variance =
+                    sigma_a * sigma_a + sigma_x * sigma_x - 2.0 * rho * sigma_a * sigma_x;
+                let z = (mu_x + rho * sigma_x * sigma_a - sigma_x * sigma_x - t.ln()) / sigma_x;
+                return Ok(survival + (mu_a - mu_x + 0.5 * variance).exp() * normal_cdf_exact(z));
+            }
+            (
+                mu_a - slope * mu_x,
+                slope,
+                sigma_a * (1.0 - rho * rho).sqrt(),
+            )
+        }
+        AlaeDependenceModel::Proportional { .. } => unreachable!("handled by scaled layer"),
+    };
+    // Condition on X below t. Above t the indemnity alone exhausts the limit.
+    let extra = integrate_finite(
+        |x| {
+            let z = (slope.mul_add(x.ln(), intercept) - (t - x).ln()) / sd;
+            severity_pdf(severity, x) * normal_cdf_exact(z)
+        },
+        0.0,
+        t,
+        anchors,
+        QUAD_REL_TOL * survival,
+    )?;
+    Ok((survival + extra).min(1.0))
+}
+
 /// Compute ALAE-aware excess layer expected loss `LAS_τ(attachment + limit) - LAS_τ(attachment)`.
 pub fn alae_excess_layer_expected_loss(
     severity: &SeverityDistribution,
@@ -583,11 +652,55 @@ pub fn alae_excess_layer_expected_loss(
 ) -> Result<f64, PricingError> {
     require_non_negative(attachment, "attachment must be >= 0")?;
     require_positive(limit, "layer limit must be > 0")?;
-    let top = alae_loss_severity(severity, attachment + limit, dependence, treatment)?;
-    let bot = if attachment > 0.0 {
-        alae_loss_severity(severity, attachment, dependence, treatment)?
-    } else {
-        0.0
+    validate_dependence(dependence)?;
+    if attachment == 0.0 {
+        // At ground level the uncapped expense is included in full.
+        return alae_loss_severity(severity, limit, dependence, treatment);
+    }
+    if treatment == AlaePolicyTreatment::InAddition {
+        // Check the marginal and moment requirements before cancelling E[A].
+        alae_loss_severity(severity, attachment, dependence, treatment)?;
+        return severity.layer_expected_loss(attachment, limit);
+    }
+    let proportional = match dependence {
+        AlaeDependenceModel::Proportional { k } => Some(k),
+        AlaeDependenceModel::PowerLaw { c, gamma: 1.0 } => Some(c),
+        AlaeDependenceModel::PowerLawLognormal { c, gamma: 1.0, cv }
+            if cv == 0.0 || treatment == AlaePolicyTreatment::ProRata =>
+        {
+            Some(c)
+        }
+        _ => None,
     };
-    Ok((top - bot).max(0.0))
+    if let Some(k) = proportional {
+        let scale = 1.0 + k;
+        let divisor = if treatment == AlaePolicyTreatment::Included {
+            scale
+        } else {
+            1.0
+        };
+        let loss = scale * severity.layer_expected_loss(attachment / divisor, limit / divisor)?;
+        return if loss.is_finite() {
+            Ok(loss)
+        } else {
+            Err(PricingError::OutOfBounds("non-finite ALAE layer loss"))
+        };
+    }
+    let top = alae_loss_severity(severity, attachment + limit, dependence, treatment)?;
+    let bot = alae_loss_severity(severity, attachment, dependence, treatment)?;
+    if top - bot > 0.01 * top {
+        return Ok(top - bot);
+    }
+    let anchors = severity_anchors(severity);
+    let offsets: Vec<_> = anchors.iter().map(|x| x - attachment).collect();
+    integrate_finite(
+        |t| {
+            layer_slope(severity, attachment + t, dependence, treatment, &anchors)
+                .unwrap_or(f64::NAN)
+        },
+        0.0,
+        limit,
+        &offsets,
+        0.0,
+    )
 }

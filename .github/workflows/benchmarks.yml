@@ -8,6 +8,8 @@ on:
     branches: [main]
     paths:
       - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
       - src/**
       - benches/**
       - scripts/bench-report.py
@@ -69,9 +71,9 @@ jobs:
           BENCH_FILTER: ${{ inputs.filter || '' }}
         run: |
           if [ -n "$BENCH_FILTER" ]; then
-            cargo bench --bench pricing_bench -- --noplot "$BENCH_FILTER"
+            cargo bench --locked --bench pricing_bench -- --noplot "$BENCH_FILTER"
           else
-            cargo bench --bench pricing_bench -- --noplot
+            cargo bench --locked --bench pricing_bench -- --noplot
           fi
 
       - name: Compare against i9-14900K baseline and render SVG

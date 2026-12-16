@@ -1,0 +1,70 @@
+kind	caller	native_default	native_all	windows	wasm
+ffi-no-direct-catch	pk_claim_amounts_ptr	0	0	0	1
+ffi-no-direct-catch	pk_claim_med_only_ptr	0	0	0	1
+ffi-no-direct-catch	pk_classical_credibility	0	0	0	1
+ffi-no-direct-catch	pk_ilf_gamma	0	0	0	1
+ffi-no-direct-catch	pk_ilf_lognormal	0	0	0	1
+ffi-no-direct-catch	pk_ilf_lomax	0	0	0	1
+ffi-no-direct-catch	pk_ilf_spliced_gamma_pareto	0	0	0	1
+ffi-no-direct-catch	pk_max_claims	0	0	0	1
+ffi-no-direct-catch	pk_mbbefd_layer_factor	0	0	0	1
+ffi-no-direct-catch	pk_mbbefd_swiss_re_g	0	0	0	1
+ffi-no-direct-catch	pk_ncci_experience_mod	0	0	0	1
+ffi-no-direct-catch	pk_parallelogram_olf	0	0	0	1
+panic	unpack_params	21	21	21	21
+panic	double_lift_chart	19	19	19	19
+panic	hachemeister_credibility	17	17	17	17
+panic	bspline_basis	15	15	15	15
+panic	fit_glm_irls_impl	13	13	13	13
+panic	radix2_fft	12	12	12	12
+panic	fit_regularized_glm	11	11	11	11
+panic	weighted_gini_index	11	11	11	11
+panic	natural_cubic_spline_basis	8	8	8	8
+panic	"regularized_glm::<impl at src/classification/regularized_glm.rs:1192:1: 1192:18>::eta"	6	6	6	6
+panic	"regularized_glm::<impl at src/classification/regularized_glm.rs:1192:1: 1192:18>::joint_mode"	6	6	6	6
+panic	fit_glm_irls_impl::{closure#1}	5	5	5	5
+panic	nelder_mead_2d	5	5	5	5
+panic	variance_inflation_factors	5	5	5	5
+panic	bailey_simon_chi_squared	4	4	4	4
+panic	bailey_simon_multiplicative	4	4	4	4
+panic	buhlmann_straub	4	4	4	4
+panic	compute_chi_squared	4	4	4	4
+panic	delta_method_standard_errors	4	4	4	4
+panic	excess_and_shortfall	4	4	4	4
+panic	mean_preserving_pmf_from_lev	4	4	4	4
+panic	parameter_jacobian	4	4	4	4
+panic	penalized_deviance	4	4	4	4
+panic	weighted_column_moments	4	4	4	4
+panic	boundary_ray_probe::{closure#1}	3	3	3	3
+panic	central_gradient	3	3	3	3
+panic	eval_neg_ll	3	3	3	3
+panic	glm_information_criteria	3	3	3	3
+panic	predict_glm	3	3	3	3
+panic	"regularized_glm::<impl at src/classification/regularized_glm.rs:1192:1: 1192:18>::penalized_ll"	3	3	3	3
+panic	"reinsurance::<impl at src/layers/reinsurance.rs:1112:1: 1112:22>::apply_to_risks"	3	3	3	3
+panic	severity_log_lik	3	3	3	3
+panic	tweedie_log_likelihood	3	3	3	3
+panic	update_nb_theta::{closure#0}	3	3	3	3
+panic	fit_hurdle_poisson	2	2	2	2
+panic	solve_capped_rate_off_balance	2	2	2	2
+panic	weighted_gini_index::{closure#0}	2	2	2	2
+panic	boundary_ray_probe::{closure#0}	1	1	1	1
+panic	check_signed_liabilities::{closure#2}	1	1	1	1
+panic	convolve_independent_aggregates	1	1	1	1
+panic	fit_glm_irls_impl::{closure#3}	1	1	1	1
+panic	fit_glm_irls_impl::{closure#5}	1	1	1	1
+panic	fit_hurdle_poisson::{closure#1}	1	1	1	1
+panic	fit_hurdle_poisson::{closure#2}	1	1	1	1
+panic	fit_random_intercept_glmm	1	1	1	1
+panic	fit_zero_inflated_poisson	1	1	1	1
+panic	"irls_glm::<impl at src/classification/irls_glm.rs:302:1: 302:15>::relativities"	1	1	1	1
+panic	"irls_glm::<impl at src/classification/irls_glm.rs:393:1: 393:18>::try_from_rows"	1	1	1	1
+panic	portfolio_totals	1	1	1	1
+panic	portfolio_totals::{closure#0}::{closure#0}	1	1	1	1
+panic	"regularized_glm::<impl at src/classification/regularized_glm.rs:187:1: 187:26>::predict"	1	1	1	1
+panic	"regularized_glm::<impl at src/classification/regularized_glm.rs:187:1: 187:26>::predict::{closure#2}"	1	1	1	1
+panic	"regularized_glm::<impl at src/classification/regularized_glm.rs:187:1: 187:26>::relativities"	1	1	1	1
+panic	solve_capped_rate_off_balance::{closure#0}	1	1	1	1
+panic	supremum_on_box_face	1	1	1	1
+panic	supremum_on_box_face::{closure#1}	1	1	1	1
+panic	validate_lines	1	1	1	1

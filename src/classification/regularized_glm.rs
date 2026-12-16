@@ -78,7 +78,8 @@ fn ztp_mean_var(lambda: f64) -> (f64, f64) {
         (1.0 + 0.5 * lambda + l2 / 12.0, 0.5 * lambda + l2 / 6.0)
     } else {
         let m = lambda / -(-lambda).exp_m1();
-        (m, m * (1.0 + lambda - m))
+        // m - lambda = m exp(-lambda). Avoid losing the 1 at large rates.
+        (m, m * (1.0 - m * (-lambda).exp()))
     }
 }
 
@@ -220,21 +221,14 @@ impl RegularizedGlmResult {
             return Err(PricingError::InvalidParameter("offsets must be finite"));
         }
 
-        let mut preds = Vec::with_capacity(n);
-        for i in 0..n {
-            let mut eta = self.intercept + offsets.map_or(0.0, |os| os[i]);
-            let row = &x[i * p..(i + 1) * p];
-            for j in 0..p {
-                eta += row[j] * self.coefficients[j];
-            }
-            if !(eta.is_finite() && eta.abs() <= ETA_OVERFLOW_BOUND) {
-                return Err(PricingError::OutOfBounds(
-                    "linear predictor outside |eta| <= ETA_OVERFLOW_BOUND",
-                ));
-            }
-            preds.push(family_mean(family, eta));
-        }
-        Ok(preds)
+        let offsets = offsets
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .chain(std::iter::repeat(0.0));
+        predicted_means(family, x, self.intercept, &self.coefficients, offsets).map_err(|_| {
+            PricingError::OutOfBounds("linear predictor outside |eta| <= ETA_OVERFLOW_BOUND")
+        })
     }
 
     /// Return `(name, exp(beta_j))` multiplicative relativities (intercept first, then slopes).
@@ -262,6 +256,27 @@ impl RegularizedGlmResult {
     }
 }
 
+/// Fit and prediction use the same back-transformed coefficients. Callers
+/// validate the row width and supply one offset per row (zero if omitted).
+fn predicted_means(
+    family: RegularizedGlmFamily,
+    x: &[f64],
+    intercept: f64,
+    beta: &[f64],
+    offsets: impl Iterator<Item = f64>,
+) -> Result<Vec<f64>, PricingError> {
+    x.chunks_exact(beta.len())
+        .zip(offsets)
+        .map(|(row, offset)| {
+            let eta = row
+                .iter()
+                .zip(beta)
+                .fold(intercept + offset, |e, (x, b)| e + x * b);
+            Ok(family_mean(family, checked_eta(eta)?))
+        })
+        .collect()
+}
+
 #[inline]
 fn soft_threshold(u: f64, tau: f64) -> f64 {
     if u > tau {
@@ -281,10 +296,10 @@ fn eval_neg_ll(
     nb_theta: f64,
 ) -> f64 {
     let mut nll = 0.0;
-    for i in 0..y.len() {
-        let wi = weights[i];
-        let yi = y[i];
-        let ei = eta[i];
+    for ((&yi, &ei), &wi) in y.iter().zip(eta).zip(weights) {
+        if wi == 0.0 {
+            continue;
+        }
         let term = match family {
             RegularizedGlmFamily::Poisson => ei.exp() - yi * ei,
             RegularizedGlmFamily::Gamma => yi * (-ei).exp() + ei,
@@ -329,10 +344,11 @@ fn update_nb_theta(y: &[f64], mu: &[f64], weights: &[f64], init_theta: f64) -> f
     let score = |log_th: f64| -> f64 {
         let th = log_th.exp();
         let mut s = 0.0;
-        for i in 0..y.len() {
-            let yi = y[i];
-            let mui = mu[i];
-            s += weights[i]
+        for ((&yi, &mui), &wi) in y.iter().zip(mu).zip(weights) {
+            if wi == 0.0 {
+                continue;
+            }
+            s += wi
                 * (digamma(yi + th) - digamma(th) + th.ln() + 1.0
                     - (mui + th).ln()
                     - (yi + th) / (mui + th));
@@ -359,13 +375,60 @@ fn update_nb_theta(y: &[f64], mu: &[f64], weights: &[f64], init_theta: f64) -> f
     log_th.exp()
 }
 
+/// Return the weighted information and the increment z - eta directly.
+/// Subtracting eta from a rounded working response can erase small updates.
+fn working_step(family: RegularizedGlmFamily, e: f64, y: f64, w: f64, theta: f64) -> (f64, f64) {
+    if w == 0.0 {
+        return (0.0, 0.0);
+    }
+    match family {
+        RegularizedGlmFamily::BinomialLogit => {
+            let prob = family_mean(family, e);
+            let pq = (prob * (1.0 - prob)).max(BINOMIAL_VAR_FLOOR);
+            (w * pq, (y - prob) / pq)
+        }
+        RegularizedGlmFamily::BinomialCloglog => {
+            let lam = e.exp();
+            let prob = cloglog_mean(e);
+            let surv = (-lam).exp();
+            let dmu = (lam * surv).max(BINOMIAL_VAR_FLOOR);
+            let var = (prob * surv).max(BINOMIAL_VAR_FLOOR);
+            (w * dmu * dmu / var, (y - prob) / dmu)
+        }
+        RegularizedGlmFamily::ZeroTruncatedPoisson => {
+            let (m, v) = ztp_mean_var(e.exp());
+            let v = v.max(IRLS_WEIGHT_FLOOR);
+            (w * v, (y - m) / v)
+        }
+        RegularizedGlmFamily::Poisson => {
+            let m = e.exp();
+            (w * m, (y - m) / m.max(IRLS_WEIGHT_FLOOR))
+        }
+        RegularizedGlmFamily::Gamma => {
+            let m = e.exp();
+            (w, (y - m) / m.max(IRLS_WEIGHT_FLOOR))
+        }
+        RegularizedGlmFamily::Tweedie { power } => {
+            let m = e.exp();
+            (w * m.powf(2.0 - power), (y - m) / m.max(IRLS_WEIGHT_FLOOR))
+        }
+        RegularizedGlmFamily::NegativeBinomial { .. } => {
+            let m = e.exp();
+            (
+                w * m / (1.0 + m / theta),
+                (y - m) / m.max(IRLS_WEIGHT_FLOOR),
+            )
+        }
+    }
+}
+
 /// Fit a penalized Elastic Net GLM (`Poisson`, `Gamma`, `Tweedie`,
 /// `NegativeBinomial`, `BinomialLogit`, `BinomialCloglog`, or `ZeroTruncatedPoisson`)
 /// via Penalized IRLS with cyclic coordinate descent.
 ///
 /// * `x` — row-major `n × p` feature matrix (without intercept column; `p >= 1`).
 /// * `y` — response vector of length `n`.
-/// * `weights` — optional positive observation weights (defaults to `1.0`).
+/// * `weights` — optional non-negative observation weights (defaults to `1.0`).
 /// * `offsets` — optional linear-predictor offsets `o_i` (e.g. `ln(exposure_i)`, defaults to `0.0`).
 pub fn fit_regularized_glm(
     x: &[f64],
@@ -408,33 +471,35 @@ pub fn fit_regularized_glm(
         require_positive(th, "fixed_theta must be > 0")?;
     }
 
-    let w_vec: Vec<f64> = match weights {
-        Some(ws) => {
-            if ws.len() != n {
-                return Err(PricingError::DimensionMismatch(
-                    "weights length must equal n",
-                ));
-            }
-            for &wi in ws {
-                require_non_negative(wi, "weights must be >= 0")?;
-            }
-            ws.to_vec()
+    let unit_weights;
+    let weights = if let Some(ws) = weights {
+        if ws.len() != n {
+            return Err(PricingError::DimensionMismatch(
+                "weights length must equal n",
+            ));
         }
-        None => vec![1.0; n],
+        for &wi in ws {
+            require_non_negative(wi, "weights must be >= 0")?;
+        }
+        ws
+    } else {
+        unit_weights = vec![1.0; n];
+        &unit_weights
     };
-    let o_vec: Vec<f64> = match offsets {
-        Some(os) => {
-            if os.len() != n {
-                return Err(PricingError::DimensionMismatch(
-                    "offsets length must equal n",
-                ));
-            }
-            for &oi in os {
-                require_finite(oi, "offsets must be finite")?;
-            }
-            os.to_vec()
+    let zero_offsets;
+    let offsets = if let Some(os) = offsets {
+        if os.len() != n {
+            return Err(PricingError::DimensionMismatch(
+                "offsets length must equal n",
+            ));
         }
-        None => vec![0.0; n],
+        for &oi in os {
+            require_finite(oi, "offsets must be finite")?;
+        }
+        os
+    } else {
+        zero_offsets = vec![0.0; n];
+        &zero_offsets
     };
 
     for &xi in x {
@@ -458,17 +523,23 @@ pub fn fit_regularized_glm(
         }
     }
 
-    let total_w: f64 = w_vec.iter().sum();
+    let total_w: f64 = weights.iter().sum();
     require_positive(total_w, "sum of weights must be > 0")?;
 
     // Weighted column standardization (dropping zero-variance columns cleanly).
-    let (col_means, col_sds) = weighted_column_moments(x, n, p, &w_vec, total_w);
+    let (col_means, col_sds) = weighted_column_moments(x, p, weights, total_w);
     let mut x_std = vec![0.0; n * p]; // column-major: col j at j*n..(j+1)*n
-    for j in 0..p {
-        let (m, sd) = (col_means[j], col_sds[j]);
+    for (j, (column, (&m, &sd))) in x_std
+        .chunks_exact_mut(n)
+        .zip(col_means.iter().zip(&col_sds))
+        .enumerate()
+    {
         if sd >= ZERO_SD_TOL {
-            for i in 0..n {
-                x_std[j * n + i] = (x[i * p + j] - m) / sd;
+            let values = x.iter().skip(j).step_by(p);
+            for ((entry, &xi), &wi) in column.iter_mut().zip(values).zip(weights) {
+                if wi > 0.0 {
+                    *entry = standardize(xi, m, sd);
+                }
             }
         }
     }
@@ -476,19 +547,19 @@ pub fn fit_regularized_glm(
     // Initialize intercept from weighted mean response.
     let y_bar: f64 = y
         .iter()
-        .zip(w_vec.iter())
+        .zip(weights.iter())
         .map(|(yi, wi)| yi * wi)
         .sum::<f64>()
         / total_w;
-    let off_bar: f64 = o_vec
+    let off_bar: f64 = offsets
         .iter()
-        .zip(w_vec.iter())
+        .zip(weights.iter())
         .map(|(oi, wi)| oi * wi)
         .sum::<f64>()
         / total_w;
     let mut beta0 = if options.family == RegularizedGlmFamily::BinomialLogit {
         let p0 = y_bar.clamp(BINOMIAL_INIT_EPS, 1.0 - BINOMIAL_INIT_EPS);
-        (p0 / (1.0 - p0)).ln()
+        (p0 / (1.0 - p0)).ln() - off_bar
     } else if options.family == RegularizedGlmFamily::BinomialCloglog {
         let p0 = y_bar.clamp(BINOMIAL_INIT_EPS, 1.0 - BINOMIAL_INIT_EPS);
         (-(-p0).ln_1p()).ln() - off_bar
@@ -509,9 +580,7 @@ pub fn fit_regularized_glm(
     };
 
     let mut eta = vec![0.0; n];
-    let mut mu = vec![0.0; n];
     let mut irls_w = vec![0.0; n];
-    let mut z_work = vec![0.0; n];
     let mut resid = vec![0.0; n];
 
     let mut prev_obj = f64::INFINITY;
@@ -521,76 +590,19 @@ pub fn fit_regularized_glm(
     let l1_pen = options.lambda * options.alpha;
     let l2_pen = options.lambda * (1.0 - options.alpha);
 
+    for (e, &offset) in eta.iter_mut().zip(offsets) {
+        *e = checked_eta(beta0 + offset)?;
+    }
+    let mut prev_beta = vec![0.0; p];
     for outer in 0..options.max_outer_iter {
         iterations = outer + 1;
         let prev_beta0 = beta0;
-        let prev_beta = beta.clone();
+        prev_beta.copy_from_slice(&beta);
 
-        // Compute linear predictor, mean, IRLS working weights, and working response.
-        for i in 0..n {
-            let mut lin = beta0 + o_vec[i];
-            for j in 0..p {
-                if beta[j] != 0.0 {
-                    lin += x_std[j * n + i] * beta[j];
-                }
-            }
-            let e = checked_eta(lin)?;
-            eta[i] = e;
-            match options.family {
-                RegularizedGlmFamily::Poisson => {
-                    let m = e.exp();
-                    mu[i] = m;
-                    irls_w[i] = w_vec[i] * m;
-                    z_work[i] = e + (y[i] - m) / m.max(IRLS_WEIGHT_FLOOR);
-                }
-                RegularizedGlmFamily::Gamma => {
-                    let m = e.exp();
-                    mu[i] = m;
-                    irls_w[i] = w_vec[i];
-                    z_work[i] = e + (y[i] - m) / m.max(IRLS_WEIGHT_FLOOR);
-                }
-                RegularizedGlmFamily::Tweedie { power } => {
-                    let m = e.exp();
-                    mu[i] = m;
-                    irls_w[i] = w_vec[i] * m.powf(2.0 - power);
-                    z_work[i] = e + (y[i] - m) / m.max(IRLS_WEIGHT_FLOOR);
-                }
-                RegularizedGlmFamily::NegativeBinomial { .. } => {
-                    let m = e.exp();
-                    mu[i] = m;
-                    irls_w[i] = w_vec[i] * m / (1.0 + m / nb_theta);
-                    z_work[i] = e + (y[i] - m) / m.max(IRLS_WEIGHT_FLOOR);
-                }
-                RegularizedGlmFamily::ZeroTruncatedPoisson => {
-                    // Canonical (natural-parameter) family in η: Newton = Fisher scoring,
-                    // score y - m, information Var(Y | Y > 0) = m (1 + λ - m).
-                    let (m, v) = ztp_mean_var(e.exp());
-                    let v = v.max(IRLS_WEIGHT_FLOOR);
-                    mu[i] = m;
-                    irls_w[i] = w_vec[i] * v;
-                    z_work[i] = e + (y[i] - m) / v;
-                }
-                RegularizedGlmFamily::BinomialLogit => {
-                    let prob = 1.0 / (1.0 + (-e).exp());
-                    mu[i] = prob;
-                    let pq = (prob * (1.0 - prob)).max(BINOMIAL_VAR_FLOOR);
-                    irls_w[i] = w_vec[i] * pq;
-                    z_work[i] = e + (y[i] - prob) / pq;
-                }
-                RegularizedGlmFamily::BinomialCloglog => {
-                    // Fisher scoring: dπ/dη = λ (1 - π) with λ = e^η, working weight
-                    // (dπ/dη)² / (π (1 - π)) = λ² (1 - π) / π, z = η + (y - π) / (dπ/dη).
-                    let lam = e.exp();
-                    let prob = cloglog_mean(e);
-                    let surv = (-lam).exp();
-                    mu[i] = prob;
-                    let dmu = (lam * surv).max(BINOMIAL_VAR_FLOOR);
-                    let var = (prob * surv).max(BINOMIAL_VAR_FLOOR);
-                    irls_w[i] = w_vec[i] * dmu * dmu / var;
-                    z_work[i] = e + (y[i] - prob) / dmu;
-                }
-            }
-            resid[i] = z_work[i] - e;
+        let samples = y.iter().zip(weights).zip(&eta);
+        for (((&yi, &wi), &e), (weight, residual)) in samples.zip(irls_w.iter_mut().zip(&mut resid))
+        {
+            (*weight, *residual) = working_step(options.family, e, yi, wi, nb_theta);
         }
 
         let sum_irls_w: f64 = irls_w.iter().sum();
@@ -616,18 +628,15 @@ pub fn fit_regularized_glm(
             }
 
             // 2. Penalized coordinates j = 0..p.
-            for j in 0..p {
-                if col_sds[j] < ZERO_SD_TOL {
+            for ((col, &sd), coefficient) in x_std.chunks_exact(n).zip(&col_sds).zip(&mut beta) {
+                if sd < ZERO_SD_TOL {
                     continue;
                 }
-                let col = &x_std[j * n..(j + 1) * n];
-                let bj = beta[j];
+                let bj = *coefficient;
                 let mut u_j = 0.0;
                 let mut v_j = 0.0;
-                for i in 0..n {
-                    let xij = col[i];
-                    let wi = irls_w[i];
-                    u_j += wi * xij * (resid[i] + xij * bj);
+                for ((&xij, &wi), &r) in col.iter().zip(&irls_w).zip(&resid) {
+                    u_j += wi * xij * (r + xij * bj);
                     v_j += wi * xij * xij;
                 }
                 u_j /= total_w;
@@ -635,9 +644,9 @@ pub fn fit_regularized_glm(
                 let b_new = soft_threshold(u_j, l1_pen) / (v_j + l2_pen).max(1e-15);
                 let db = b_new - bj;
                 if db != 0.0 {
-                    beta[j] = b_new;
-                    for i in 0..n {
-                        resid[i] -= col[i] * db;
+                    *coefficient = b_new;
+                    for (r, &xij) in resid.iter_mut().zip(col) {
+                        *r -= xij * db;
                     }
                     max_delta = max_delta.max(db.abs());
                 }
@@ -648,27 +657,30 @@ pub fn fit_regularized_glm(
             }
         }
 
-        // Update Negative Binomial dispersion if estimated.
-        if let RegularizedGlmFamily::NegativeBinomial { fixed_theta: None } = options.family {
-            for i in 0..n {
-                let mut lin = beta0 + o_vec[i];
-                for j in 0..p {
-                    lin += x_std[j * n + i] * beta[j];
+        // Refresh the predictor once for the likelihood and the next IRLS step.
+        for (e, &offset) in eta.iter_mut().zip(offsets) {
+            *e = beta0 + offset;
+        }
+        for (col, &b) in x_std.chunks_exact(n).zip(&beta) {
+            if b != 0.0 {
+                for (e, &xi) in eta.iter_mut().zip(col) {
+                    *e += xi * b;
                 }
-                mu[i] = checked_eta(lin)?.exp();
             }
-            nb_theta = update_nb_theta(y, &mu, &w_vec, nb_theta);
+        }
+        for &e in &eta {
+            checked_eta(e)?;
         }
 
-        // Evaluate penalized objective.
-        for i in 0..n {
-            let mut lin = beta0 + o_vec[i];
-            for j in 0..p {
-                lin += x_std[j * n + i] * beta[j];
+        if let RegularizedGlmFamily::NegativeBinomial { fixed_theta: None } = options.family {
+            // The residual workspace is free until the next working step.
+            for (mean, &e) in resid.iter_mut().zip(&eta) {
+                *mean = e.exp();
             }
-            eta[i] = checked_eta(lin)?;
+            nb_theta = update_nb_theta(y, &resid, weights, nb_theta);
         }
-        let nll = eval_neg_ll(options.family, y, &eta, &w_vec, nb_theta) / total_w;
+
+        let nll = eval_neg_ll(options.family, y, &eta, weights, nb_theta) / total_w;
         let l1: f64 = beta.iter().map(|b| b.abs()).sum();
         let l2: f64 = beta.iter().map(|b| b * b).sum();
         let obj = nll + l1_pen * l1 + 0.5 * l2_pen * l2;
@@ -695,27 +707,24 @@ pub fn fit_regularized_glm(
     }
 
     // Back-transform coefficients to original feature scale.
-    let mut orig_beta = vec![0.0; p];
     let mut orig_intercept = beta0;
-    for j in 0..p {
-        if col_sds[j] >= ZERO_SD_TOL {
-            orig_beta[j] = beta[j] / col_sds[j];
-            orig_intercept -= col_means[j] * orig_beta[j];
+    for ((b, &mean), &sd) in beta.iter_mut().zip(&col_means).zip(&col_sds) {
+        if sd >= ZERO_SD_TOL {
+            *b /= sd;
+            orig_intercept -= mean * *b;
         }
     }
 
-    let mut fitted_means = Vec::with_capacity(n);
-    for i in 0..n {
-        let mut lin = orig_intercept + o_vec[i];
-        for j in 0..p {
-            lin += x[i * p + j] * orig_beta[j];
-        }
-        fitted_means.push(family_mean(options.family, checked_eta(lin)?));
-    }
-
+    let fitted_means = predicted_means(
+        options.family,
+        x,
+        orig_intercept,
+        &beta,
+        offsets.iter().copied(),
+    )?;
     Ok(RegularizedGlmResult {
         intercept: orig_intercept,
-        coefficients: orig_beta,
+        coefficients: beta,
         fitted_means,
         nb_theta: matches!(
             options.family,
@@ -982,6 +991,32 @@ pub fn fit_zero_inflated_poisson(
 // 3.2 B-Splines (Cox–de Boor) & Natural Cubic Splines
 // ===========================================================================
 
+fn spline_matrix(rows: usize, cols: usize) -> Result<Vec<f64>, PricingError> {
+    let len = rows.checked_mul(cols).ok_or(PricingError::OutOfBounds(
+        "spline basis matrix dimensions overflow usize",
+    ))?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| PricingError::OutOfBounds("spline basis matrix exceeds available capacity"))?;
+    out.resize(len, 0.0);
+    Ok(out)
+}
+
+// One Cox–de Boor term. Only active spans contain x. Evaluating the ratio
+// elsewhere can overflow even though the term is identically zero.
+fn bspline_term(x: f64, start: f64, end: f64, weight: f64) -> f64 {
+    if weight == 0.0 || start == end {
+        return 0.0;
+    }
+    let width = end - start;
+    let fraction = if width.is_finite() {
+        (x - start) / width
+    } else {
+        (0.5 * x - 0.5 * start) / (0.5 * end - 0.5 * start)
+    };
+    fraction * weight
+}
+
 /// Evaluate the B-spline basis of degree `degree` at points `xs` over
 /// non-decreasing knot vector `knots` (`t_0 <= t_1 <= ... <= t_M`) via the
 /// Cox–de Boor recursion (`0/0 ≡ 0`).
@@ -1011,8 +1046,8 @@ pub fn bspline_basis(
             "knots.len() must be at least 2 * degree + 2",
         ));
     }
-    for w in knots.windows(2) {
-        if !w[0].is_finite() || !w[1].is_finite() || w[1] < w[0] {
+    for &[left, right] in knots.array_windows() {
+        if !left.is_finite() || !right.is_finite() || right < left {
             return Err(PricingError::InvalidParameter(
                 "knots must be finite and non-decreasing",
             ));
@@ -1020,59 +1055,46 @@ pub fn bspline_basis(
     }
     let m = knots.len() - 1;
     let n_basis = m - degree;
-    let lo = knots[degree];
-    let hi = knots[n_basis];
+    let Some(&[lo, .., hi]) = knots.get(degree..=n_basis) else {
+        return Err(PricingError::InvalidParameter("B-spline domain is empty"));
+    };
     if !(hi > lo) {
         return Err(PricingError::InvalidParameter(
             "B-spline valid domain [t_degree, t_{M-degree}] must have positive length",
         ));
     }
-    let n = xs.len();
-    let total = n.checked_mul(n_basis).ok_or(PricingError::OutOfBounds(
-        "B-spline basis matrix dimensions overflow usize",
-    ))?;
-    let mut out = vec![0.0; total];
-
-    let mut b_prev = vec![0.0; m];
-    let mut b_curr = vec![0.0; m];
-
-    for (row, &x) in xs.iter().enumerate() {
+    let mut out = spline_matrix(xs.len(), n_basis)?;
+    let mut prev = vec![0.0; m];
+    let mut curr = vec![0.0; m];
+    for (row, &x) in out.chunks_exact_mut(n_basis).zip(xs) {
         require_finite(x, "evaluation point x must be finite")?;
         if x < lo || x > hi {
             return Err(PricingError::OutOfBounds(
                 "B-spline evaluation point outside valid domain [t_degree, t_{M-degree}]",
             ));
         }
-        // Largest non-empty span k in [degree, n_basis) with t_k <= x (x < t_{k+1}
-        // automatically, except at x = hi where this selects the last non-empty span).
-        let mut span = degree;
-        for k in degree..n_basis {
-            if knots[k] < knots[k + 1] && knots[k] <= x {
-                span = k;
-            }
+        // Degree zero has half-open spans, reversed at hi to take the left limit.
+        for (value, &[left, right]) in prev.iter_mut().zip(knots.array_windows()) {
+            let active = if x == hi {
+                left < x && x <= right
+            } else {
+                left <= x && x < right
+            };
+            *value = f64::from(active);
         }
-        b_prev.fill(0.0);
-        b_prev[span] = 1.0;
         for k in 1..=degree {
-            let len = m - k;
-            for j in 0..len {
-                let d1 = knots[j + k] - knots[j];
-                let d2 = knots[j + k + 1] - knots[j + 1];
-                let t1 = if d1 > 0.0 {
-                    (x - knots[j]) / d1 * b_prev[j]
-                } else {
-                    0.0
-                };
-                let t2 = if d2 > 0.0 {
-                    (knots[j + k + 1] - x) / d2 * b_prev[j + 1]
-                } else {
-                    0.0
-                };
-                b_curr[j] = t1 + t2;
+            // At step k the shifted knot pairs bound exactly m-k output entries.
+            let endpoints = knots.array_windows().zip(knots.array_windows().skip(k));
+            for ((value, &[u, v]), (&[a, b], &[c, d])) in
+                curr.iter_mut().zip(prev.array_windows()).zip(endpoints)
+            {
+                *value = bspline_term(x, a, c, u) + bspline_term(x, d, b, v);
             }
-            std::mem::swap(&mut b_prev, &mut b_curr);
+            std::mem::swap(&mut prev, &mut curr);
         }
-        out[row * n_basis..(row + 1) * n_basis].copy_from_slice(&b_prev[..n_basis]);
+        for (value, &basis) in row.iter_mut().zip(&prev) {
+            *value = basis;
+        }
     }
 
     Ok((n_basis, out))
@@ -1091,38 +1113,53 @@ pub fn natural_cubic_spline_basis(
         return Err(PricingError::EmptyInput("xs must not be empty"));
     }
     let k_len = knots.len();
-    if k_len < 3 {
+    let &[ref inner @ .., penultimate, last] = knots else {
         return Err(PricingError::InvalidParameter(
             "natural cubic spline requires at least 3 strictly increasing knots",
         ));
+    };
+    if inner.is_empty()
+        || knots
+            .array_windows()
+            .any(|&[a, b]| !a.is_finite() || !b.is_finite() || b <= a)
+    {
+        return Err(PricingError::InvalidParameter(
+            "natural cubic spline requires at least 3 finite strictly increasing knots",
+        ));
     }
-    for w in knots.windows(2) {
-        if !w[0].is_finite() || !w[1].is_finite() || !(w[1] > w[0]) {
-            return Err(PricingError::InvalidParameter(
-                "natural cubic spline knots must be finite and strictly increasing",
-            ));
-        }
-    }
-
-    let xi_k = knots[k_len - 1];
-    let xi_km1 = knots[k_len - 2];
-    let denom_km1 = xi_k - xi_km1;
-    let n = xs.len();
-    let total = n.checked_mul(k_len).ok_or(PricingError::OutOfBounds(
-        "natural cubic spline basis matrix dimensions overflow usize",
-    ))?;
-    let mut out = vec![0.0; total];
-
-    for (row, &x) in xs.iter().enumerate() {
+    let mut out = spline_matrix(xs.len(), k_len)?;
+    let tail = last - penultimate;
+    for (row, &x) in out.chunks_exact_mut(k_len).zip(xs) {
         require_finite(x, "evaluation point x must be finite")?;
-        let base = row * k_len;
-        out[base] = 1.0;
-        out[base + 1] = x;
-        let pos_k = (x - xi_k).max(0.0).powi(3);
-        let d_km1 = ((x - xi_km1).max(0.0).powi(3) - pos_k) / denom_km1;
-        for j in 0..(k_len - 2) {
-            let d_j = ((x - knots[j]).max(0.0).powi(3) - pos_k) / (xi_k - knots[j]);
-            out[base + 2 + j] = d_j - d_km1;
+        let [intercept, linear, columns @ ..] = row else {
+            return Err(PricingError::DimensionMismatch(
+                "natural spline row is too short",
+            ));
+        };
+        *intercept = 1.0;
+        *linear = x;
+        for (value, &knot) in columns.iter_mut().zip(inner) {
+            let span = last - knot;
+            let gap = penultimate - knot;
+            // Factor the difference of truncated cubes before evaluating it.
+            // Beyond the last knot the cubic and quadratic terms cancel exactly.
+            *value = if x <= knot {
+                0.0
+            } else if x >= last {
+                gap * span + gap * tail + 3.0 * (gap * (x - last))
+            } else if x <= penultimate {
+                let r = x - knot;
+                r * (r / span) * r
+            } else {
+                let r = x - knot;
+                let u = x - penultimate;
+                gap * (r * (r / span) + r * (u / span) + (u * (u / span)) * (1.0 - u / tail))
+            };
+            if !value.is_finite() || !span.is_finite() {
+                return Err(PricingError::OutOfBounds(
+                    "natural cubic spline exceeds floating-point range",
+                ));
+            }
         }
     }
 
@@ -1165,11 +1202,10 @@ pub struct RandomInterceptGlmmResult {
     pub converged: bool,
 }
 
-/// Validated GLMM data (`x` row-major `n × p`, no intercept column).
+/// Each standardized design row includes a leading 1, even for intercept-only fits.
 struct GlmmData<'a> {
-    x: &'a [f64],
-    n: usize,
-    p: usize,
+    x: Vec<f64>,
+    q: usize,
     y: &'a [f64],
     w: Vec<f64>,
     o: Vec<f64>,
@@ -1189,29 +1225,77 @@ struct JointMode {
     converged: bool,
 }
 
+/// One row of the fixed/random cross block and the corresponding random-effect terms.
+struct GroupStep<'a> {
+    cross: &'a mut [f64],
+    diagonal: f64,
+    gradient: f64,
+    delta: f64,
+}
+
+/// Accumulate the lower triangle of scale × x xᵀ in a square row-major matrix.
+fn add_outer_product(matrix: &mut [f64], x: &[f64], scale: f64) {
+    for (i, (row, &xi)) in matrix.chunks_exact_mut(x.len()).zip(x).enumerate() {
+        let factor = scale * xi;
+        for (entry, &xj) in row.iter_mut().zip(x).take(i + 1) {
+            *entry += factor * xj;
+        }
+    }
+}
+
 impl GlmmData<'_> {
-    /// Linear predictors `η_i = o_i + β_0 + x_i^T β + u_{g(i)}` (overflow-checked).
+    fn observations(&self) -> impl Iterator<Item = (&[f64], f64, f64, usize)> {
+        self.x
+            .chunks_exact(self.q)
+            .zip(self.y)
+            .zip(&self.w)
+            .zip(self.group_ids)
+            .map(|(((row, &y), &weight), &group)| (row, y, weight, group))
+    }
+
+    /// Linear predictors for active rows. Inactive rows have no likelihood contribution.
     fn eta(&self, beta: &[f64], u: &[f64], eta: &mut [f64]) -> Result<(), PricingError> {
-        for i in 0..self.n {
-            let mut lin = self.o[i] + beta[0] + u[self.group_ids[i]];
-            for j in 0..self.p {
-                lin += self.x[i * self.p + j] * beta[1 + j];
+        for ((row, _, weight, group), (&offset, out)) in
+            self.observations().zip(self.o.iter().zip(eta))
+        {
+            if weight == 0.0 {
+                *out = 0.0;
+                continue;
             }
-            eta[i] = checked_eta(lin)?;
+            let effect = u
+                .get(group)
+                .ok_or(PricingError::OutOfBounds("missing GLMM group effect"))?;
+            let lin = row
+                .iter()
+                .zip(beta)
+                .fold(offset + effect, |v, (x, b)| v + x * b);
+            *out = checked_eta(lin)?;
         }
         Ok(())
     }
 
-    /// Penalized log-likelihood `h = Σ w (y η - μ) - Σ u² / (2τ²)` (without `ln y!`),
-    /// or `None` if the linear predictor overflows.
+    /// Penalized log-likelihood without the constant factorial term.
     fn penalized_ll(&self, beta: &[f64], u: &[f64], inv_t2: f64, eta: &mut [f64]) -> Option<f64> {
         self.eta(beta, u, eta).ok()?;
         let mut h = 0.0;
-        for i in 0..self.n {
-            h += self.w[i] * (self.y[i] * eta[i] - eta[i].exp());
+        for ((&y, &w), &e) in self.y.iter().zip(&self.w).zip(eta.iter()) {
+            if w > 0.0 {
+                h += w * (y * e - e.exp());
+            }
         }
         h -= 0.5 * inv_t2 * u.iter().map(|v| v * v).sum::<f64>();
         h.is_finite().then_some(h)
+    }
+
+    fn group_means(&self, eta: &[f64]) -> Result<Vec<f64>, PricingError> {
+        let mut sums = vec![0.0; self.n_groups];
+        for ((&group, &w), &e) in self.group_ids.iter().zip(&self.w).zip(eta) {
+            let total = sums
+                .get_mut(group)
+                .ok_or(PricingError::OutOfBounds("missing GLMM group total"))?;
+            *total += w * e.exp();
+        }
+        Ok(sums)
     }
 
     /// Penalized Newton–Raphson (= PIRLS for the canonical log link) on `θ = [β; u]` with
@@ -1223,12 +1307,12 @@ impl GlmmData<'_> {
         max_iter: usize,
         param_rtol: f64,
     ) -> Result<JointMode, PricingError> {
-        let q = self.p + 1;
+        let q = self.q;
         let g_n = self.n_groups;
         let inv_t2 = 1.0 / tau2;
         let mut beta = start.beta.clone();
         let mut u = start.u.clone();
-        let mut eta = vec![0.0; self.n];
+        let mut eta = vec![0.0; self.y.len()];
         let mut h =
             self.penalized_ll(&beta, &u, inv_t2, &mut eta)
                 .ok_or(PricingError::NonConvergence(
@@ -1238,70 +1322,76 @@ impl GlmmData<'_> {
 
         let mut a_mat = vec![0.0; q * q];
         let mut b_mat = vec![0.0; g_n * q]; // row g: Σ_{i∈g} w μ x̃_i
-        let mut d_diag = vec![0.0; g_n];
+        let mut groups: Vec<_> = b_mat
+            .chunks_exact_mut(q)
+            .map(|cross| GroupStep {
+                cross,
+                diagonal: 0.0,
+                gradient: 0.0,
+                delta: 0.0,
+            })
+            .collect();
         let mut g_beta = vec![0.0; q];
-        let mut g_u = vec![0.0; g_n];
-        let mut xt = vec![0.0; q];
+        let mut rhs = vec![0.0; q];
         let mut trial_beta = vec![0.0; q];
         let mut trial_u = vec![0.0; g_n];
 
         for _ in 0..max_iter {
-            // Gradient and negative Hessian at the current iterate (`eta` is current).
             a_mat.fill(0.0);
-            b_mat.fill(0.0);
             g_beta.fill(0.0);
-            for (g, ug) in u.iter().enumerate() {
-                d_diag[g] = inv_t2;
-                g_u[g] = -ug * inv_t2;
+            for (group, &ug) in groups.iter_mut().zip(&u) {
+                group.diagonal = inv_t2;
+                group.gradient = -ug * inv_t2;
+                group.cross.fill(0.0);
             }
-            for i in 0..self.n {
-                let mu = eta[i].exp();
-                let wm = self.w[i] * mu;
-                let r = self.w[i] * (self.y[i] - mu);
-                let g = self.group_ids[i];
-                xt[0] = 1.0;
-                xt[1..].copy_from_slice(&self.x[i * self.p..(i + 1) * self.p]);
-                for a in 0..q {
-                    g_beta[a] += r * xt[a];
-                    b_mat[g * q + a] += wm * xt[a];
-                    for b in 0..=a {
-                        a_mat[a * q + b] += wm * xt[a] * xt[b];
-                    }
+            for ((x, y, w, id), &e) in self.observations().zip(&eta) {
+                if w == 0.0 {
+                    continue;
                 }
-                g_u[g] += r;
-                d_diag[g] += wm;
+                let group = groups
+                    .get_mut(id)
+                    .ok_or(PricingError::OutOfBounds("missing GLMM group block"))?;
+                let mu = e.exp();
+                let wm = w * mu;
+                let residual = w * (y - mu);
+                for ((gradient, cross), &v) in g_beta.iter_mut().zip(group.cross.iter_mut()).zip(x)
+                {
+                    *gradient += residual * v;
+                    *cross += wm * v;
+                }
+                add_outer_product(&mut a_mat, x, wm);
+                group.gradient += residual;
+                group.diagonal += wm;
             }
+
             // Schur complement S = A - B^T D^{-1} B, rhs = g_β - B^T D^{-1} g_u.
-            let mut rhs = g_beta.clone();
-            for g in 0..g_n {
-                let bg = &b_mat[g * q..(g + 1) * q];
-                let inv_d = 1.0 / d_diag[g];
-                for a in 0..q {
-                    rhs[a] -= bg[a] * inv_d * g_u[g];
-                    for b in 0..=a {
-                        a_mat[a * q + b] -= bg[a] * bg[b] * inv_d;
-                    }
+            rhs.copy_from_slice(&g_beta);
+            for group in &groups {
+                let inv_d = 1.0 / group.diagonal;
+                for (value, &cross) in rhs.iter_mut().zip(group.cross.iter()) {
+                    *value -= cross * inv_d * group.gradient;
                 }
+                add_outer_product(&mut a_mat, group.cross, -inv_d);
             }
-            for a in 0..q {
-                for b in 0..a {
-                    a_mat[b * q + a] = a_mat[a * q + b];
+            // Copy the lower triangle into the upper triangle before the core solve.
+            for j in 1..q {
+                let (earlier, current) = a_mat.split_at_mut(j * q);
+                for (upper, &lower) in earlier.iter_mut().skip(j).step_by(q).zip(current.iter()) {
+                    *upper = lower;
                 }
             }
             let d_beta = cholesky_solve(&a_mat, q, &rhs)?;
             let mut decrement = 0.0;
             let mut max_rel_step = 0.0_f64;
-            for a in 0..q {
-                decrement += d_beta[a] * g_beta[a];
-                max_rel_step = max_rel_step.max(d_beta[a].abs() / (1.0 + beta[a].abs()));
+            for ((&d, &g), &b) in d_beta.iter().zip(&g_beta).zip(&beta) {
+                decrement += d * g;
+                max_rel_step = max_rel_step.max(d.abs() / (1.0 + b.abs()));
             }
-            let mut d_u = vec![0.0; g_n];
-            for g in 0..g_n {
-                let bg = &b_mat[g * q..(g + 1) * q];
-                let dot: f64 = bg.iter().zip(&d_beta).map(|(b, d)| b * d).sum();
-                d_u[g] = (g_u[g] - dot) / d_diag[g];
-                decrement += d_u[g] * g_u[g];
-                max_rel_step = max_rel_step.max(d_u[g].abs() / (1.0 + u[g].abs()));
+            for (group, &ug) in groups.iter_mut().zip(&u) {
+                let dot: f64 = group.cross.iter().zip(&d_beta).map(|(b, d)| b * d).sum();
+                group.delta = (group.gradient - dot) / group.diagonal;
+                decrement += group.delta * group.gradient;
+                max_rel_step = max_rel_step.max(group.delta.abs() / (1.0 + ug.abs()));
             }
             if !(decrement.is_finite() && max_rel_step.is_finite()) {
                 return Err(PricingError::NonConvergence(
@@ -1313,11 +1403,11 @@ impl GlmmData<'_> {
             let mut t = 1.0;
             let mut accepted = false;
             for _ in 0..=GLMM_MAX_STEP_HALVINGS {
-                for a in 0..q {
-                    trial_beta[a] = beta[a] + t * d_beta[a];
+                for ((trial, &value), &delta) in trial_beta.iter_mut().zip(&beta).zip(&d_beta) {
+                    *trial = value + t * delta;
                 }
-                for g in 0..g_n {
-                    trial_u[g] = u[g] + t * d_u[g];
+                for ((trial, &value), group) in trial_u.iter_mut().zip(&u).zip(&groups) {
+                    *trial = value + t * group.delta;
                 }
                 if let Some(h_new) = self.penalized_ll(&trial_beta, &trial_u, inv_t2, &mut eta)
                     && h_new >= h - GLMM_ASCENT_SLACK * (1.0 + h.abs())
@@ -1333,8 +1423,8 @@ impl GlmmData<'_> {
                 self.eta(&beta, &u, &mut eta)?;
                 break;
             }
-            beta.copy_from_slice(&trial_beta);
-            u.copy_from_slice(&trial_u);
+            std::mem::swap(&mut beta, &mut trial_beta);
+            std::mem::swap(&mut u, &mut trial_u);
             if 0.5 * decrement <= GLMM_NEWTON_DECREMENT_TOL && max_rel_step <= param_rtol {
                 converged = true;
                 break;
@@ -1343,10 +1433,7 @@ impl GlmmData<'_> {
 
         // Laplace marginal log-likelihood at the joint mode:
         // Σ w (y η - μ - ln y!) - Σ u²/(2τ²) - ½ Σ_g ln(1 + τ² Σ_{i∈g} w μ).
-        let mut sum_wmu = vec![0.0; g_n];
-        for i in 0..self.n {
-            sum_wmu[self.group_ids[i]] += self.w[i] * eta[i].exp();
-        }
+        let sum_wmu = self.group_means(&eta)?;
         let log_det: f64 = sum_wmu.iter().map(|s| (tau2 * s).ln_1p()).sum();
         let laplace_ll = h - self.log_factorial_sum - 0.5 * log_det;
         if !laplace_ll.is_finite() {
@@ -1363,34 +1450,48 @@ impl GlmmData<'_> {
     }
 }
 
+fn standardize(value: f64, mean: f64, sd: f64) -> f64 {
+    let diff = value - mean;
+    if diff.is_finite() {
+        diff / sd
+    } else {
+        value / sd - mean / sd
+    }
+}
+
 /// Weighted column means and (population) standard deviations of row-major `n × p` `x`.
 /// Columns with `sd < ZERO_SD_TOL` are constant (e.g. an explicit intercept column) and are
 /// dropped by [`fit_regularized_glm`] and [`fit_random_intercept_glmm`], which already carry
 /// their own unpenalized intercept.
-fn weighted_column_moments(
-    x: &[f64],
-    n: usize,
-    p: usize,
-    w: &[f64],
-    total_w: f64,
-) -> (Vec<f64>, Vec<f64>) {
-    let mut means = vec![0.0; p];
-    let mut sds = vec![0.0; p];
-    for j in 0..p {
-        let mut m = 0.0;
-        for i in 0..n {
-            m += w[i] * x[i * p + j];
-        }
-        m /= total_w;
-        let mut var = 0.0;
-        for i in 0..n {
-            let d = x[i * p + j] - m;
-            var += w[i] * d * d;
-        }
-        means[j] = m;
-        sds[j] = (var / total_w).sqrt();
-    }
-    (means, sds)
+fn weighted_column_moments(x: &[f64], p: usize, w: &[f64], total_w: f64) -> (Vec<f64>, Vec<f64>) {
+    (0..p)
+        .map(|j| {
+            let column = x
+                .iter()
+                .skip(j)
+                .step_by(p)
+                .zip(w)
+                .filter(|&(_, &wi)| wi > 0.0);
+            // Work in units of the largest active magnitude. Squaring a raw dollar
+            // amount can overflow even when the standard deviation is representable.
+            let scale = column.clone().map(|(&xi, _)| xi.abs()).fold(0.0, f64::max);
+            if scale == 0.0 {
+                return (0.0, 0.0);
+            }
+            let mean = column
+                .clone()
+                .map(|(&xi, &wi)| wi * (xi / scale))
+                .sum::<f64>()
+                / total_w;
+            let variance = column
+                .map(|(&xi, &wi)| {
+                    let d = xi / scale - mean;
+                    (wi / total_w) * d * d
+                })
+                .sum::<f64>();
+            (scale * mean, scale * variance.min(1.0).sqrt())
+        })
+        .unzip()
 }
 
 /// Fit a Laplace-approximated Poisson random-intercept GLMM
@@ -1421,7 +1522,8 @@ fn weighted_column_moments(
 /// intercept column as carried by [`crate::classification::DesignMatrix`]) are dropped
 /// exactly as in [`fit_regularized_glm`]: they are absorbed by the model intercept and their
 /// entry in `fixed_effects` is reported as `0.0` (so `fixed_effects.len() == p` always).
-/// The remaining columns together with the intercept must have full column rank
+/// The Newton solve uses centered, standardized columns and returns coefficients
+/// on the original scale. The remaining columns together with the intercept must have full column rank
 /// (otherwise [`PricingError::SingularMatrix`]).
 #[allow(clippy::too_many_arguments)]
 pub fn fit_random_intercept_glmm(
@@ -1473,6 +1575,7 @@ pub fn fit_random_intercept_glmm(
     let log_factorial_sum = y
         .iter()
         .zip(&w_vec)
+        .filter(|&(_, &wi)| wi > 0.0)
         .map(|(&yi, &wi)| wi * ln_gamma(yi + 1.0))
         .sum();
 
@@ -1483,28 +1586,46 @@ pub fn fit_random_intercept_glmm(
     };
     let glm = fit_regularized_glm(x, n, p, y, Some(&w_vec), Some(&o_vec), fixed_opts)?;
 
-    // Drop constant columns (same rule as `fit_regularized_glm`); `kept[j]` = column retained.
+    // Apply the same column selection rule as the starting Poisson fit.
     let total_w: f64 = w_vec.iter().sum();
-    let (_, col_sds) = weighted_column_moments(x, n, p, &w_vec, total_w);
-    let kept: Vec<bool> = col_sds.iter().map(|&sd| sd >= ZERO_SD_TOL).collect();
-    let p_kept = kept.iter().filter(|&&k| k).count();
-    let x_kept: Vec<f64> = if p_kept == p {
-        x.to_vec()
-    } else {
-        (0..n)
-            .flat_map(|i| {
-                let row = &x[i * p..(i + 1) * p];
-                row.iter()
-                    .zip(&kept)
-                    .filter_map(|(&v, &k)| k.then_some(v))
-                    .collect::<Vec<f64>>()
-            })
-            .collect()
-    };
+    let (means, col_sds) = weighted_column_moments(x, p, &w_vec, total_w);
+    let p_kept = col_sds.iter().filter(|&&sd| sd >= ZERO_SD_TOL).count();
+    // The Schur complement needs q × q and n_groups × q workspaces.
+    // The group count is supplied independently of the input slice lengths.
+    let q = p_kept + 1;
+    if q > n {
+        return Err(PricingError::SingularMatrix(
+            "too few rows for the GLMM fixed effects",
+        ));
+    }
+    if n.max(n_groups)
+        .checked_mul(q)
+        .and_then(|len| std::alloc::Layout::array::<f64>(len).ok())
+        .is_none()
+        || std::alloc::Layout::array::<GroupStep<'_>>(n_groups).is_err()
+    {
+        return Err(PricingError::OutOfBounds(
+            "GLMM workspace dimensions overflow",
+        ));
+    }
+    // Center and scale before forming the Newton matrix. Include the intercept
+    // here so a model with no remaining slopes still has row width one.
+    let mut design = Vec::with_capacity(n * q);
+    for (row, &w) in x.chunks_exact(p).zip(&w_vec) {
+        design.push(1.0);
+        for ((&value, &mean), &sd) in row.iter().zip(&means).zip(&col_sds) {
+            if sd >= ZERO_SD_TOL {
+                design.push(if w == 0.0 {
+                    0.0
+                } else {
+                    standardize(value, mean, sd)
+                });
+            }
+        }
+    }
     let data = GlmmData {
-        x: &x_kept,
-        n,
-        p: p_kept,
+        x: design,
+        q,
         y,
         w: w_vec,
         o: o_vec,
@@ -1512,13 +1633,18 @@ pub fn fit_random_intercept_glmm(
         n_groups,
         log_factorial_sum,
     };
-    let mut beta_start = Vec::with_capacity(p_kept + 1);
-    beta_start.push(glm.intercept);
+    let mut beta_start = Vec::with_capacity(q);
+    let intercept = glm
+        .coefficients
+        .iter()
+        .zip(&means)
+        .fold(glm.intercept, |v, (b, m)| v + b * m);
+    beta_start.push(intercept);
     beta_start.extend(
         glm.coefficients
             .iter()
-            .zip(&kept)
-            .filter_map(|(&b, &k)| k.then_some(b)),
+            .zip(&col_sds)
+            .filter_map(|(&b, &sd)| (sd >= ZERO_SD_TOL).then_some(b * sd)),
     );
     let start = JointMode {
         beta: beta_start,
@@ -1559,26 +1685,32 @@ pub fn fit_random_intercept_glmm(
         }
         s = (s + GLMM_LN_TAU2_GRID_STEP).min(ln_max);
     }
-    let (k_best, _) = grid
+    let (k_best, (grid_s, grid_mode)) = grid
         .iter()
         .enumerate()
         .max_by(|a, b| a.1.1.laplace_ll.total_cmp(&b.1.1.laplace_ll))
         .ok_or(PricingError::NonConvergence("GLMM tau^2 grid is empty"))?;
     let at_lower = k_best == 0;
-    let at_upper = k_best + 1 == grid.len() && grid[k_best].0 >= ln_max;
+    let at_upper = k_best + 1 == grid.len() && *grid_s >= ln_max;
 
     // 2. Golden-section refinement on the bracketing grid cells.
     let mut search_converged = true;
-    let (mut best_s, mut best) = (grid[k_best].0, grid[k_best].1.clone());
+    let (mut best_s, mut best) = (*grid_s, grid_mode.clone());
     if !at_lower && !at_upper {
-        let warm = grid[k_best].1.clone();
-        let mut a = grid[k_best - 1].0;
-        let mut b = grid[k_best + 1].0;
+        let warm = grid_mode;
+        let bracket = grid.windows(3).nth(k_best - 1);
+        let Some([(left, _), _, (right, _)]) = bracket else {
+            return Err(PricingError::NonConvergence(
+                "GLMM variance search has no bracket",
+            ));
+        };
+        let mut a = *left;
+        let mut b = *right;
         let gr = 0.5 * (5.0_f64.sqrt() - 1.0);
         let mut c = b - gr * (b - a);
         let mut d = a + gr * (b - a);
-        let mut mc = eval(c, &warm)?;
-        let mut md = eval(d, &warm)?;
+        let mut mc = eval(c, warm)?;
+        let mut md = eval(d, warm)?;
         search_converged = false;
         for _ in 0..GLMM_TAU_GOLDEN_MAX_ITERS {
             if b - a <= GLMM_LN_TAU2_TOL {
@@ -1590,13 +1722,13 @@ pub fn fit_random_intercept_glmm(
                 c = d;
                 mc = md;
                 d = a + gr * (b - a);
-                md = eval(d, &warm)?;
+                md = eval(d, warm)?;
             } else {
                 b = d;
                 d = c;
                 md = mc;
                 c = b - gr * (b - a);
-                mc = eval(c, &warm)?;
+                mc = eval(c, warm)?;
             }
         }
         let (s_c, m_c) = if mc.laplace_ll >= md.laplace_ll {
@@ -1614,26 +1746,34 @@ pub fn fit_random_intercept_glmm(
     let inv_t2 = 1.0 / tau_sq;
     let mut eta = vec![0.0; n];
     data.eta(&best.beta, &best.u, &mut eta)?;
-    let mut sum_mu = vec![0.0; n_groups];
-    for i in 0..n {
-        sum_mu[group_ids[i]] += data.w[i] * eta[i].exp();
-    }
+    let sum_mu = data.group_means(&eta)?;
     let group_credibilities: Vec<f64> = sum_mu.iter().map(|s| s / (s + inv_t2)).collect();
     let converged = all_converged && search_converged && !at_upper;
-    let mut kept_effects = best.beta[1..].iter();
-    let fixed_effects: Vec<f64> = kept
-        .iter()
-        .map(|&k| {
-            if k {
-                kept_effects.next().copied().unwrap_or(0.0)
-            } else {
-                0.0
-            }
-        })
-        .collect();
+
+    let (&constant, slopes) = best
+        .beta
+        .split_first()
+        .ok_or(PricingError::DimensionMismatch("missing GLMM intercept"))?;
+    let mut slopes = slopes.iter();
+    let mut intercept = constant;
+    let mut fixed_effects = vec![0.0; p];
+    for ((effect, &mean), &sd) in fixed_effects.iter_mut().zip(&means).zip(&col_sds) {
+        if sd >= ZERO_SD_TOL {
+            *effect = slopes
+                .next()
+                .ok_or(PricingError::DimensionMismatch("missing GLMM slope"))?
+                / sd;
+            intercept -= mean * *effect;
+        }
+    }
+    if !intercept.is_finite() || fixed_effects.iter().any(|b| !b.is_finite()) {
+        return Err(PricingError::OutOfBounds(
+            "GLMM coefficients outside floating-point range",
+        ));
+    }
 
     Ok(RandomInterceptGlmmResult {
-        intercept: best.beta[0],
+        intercept,
         fixed_effects,
         tau_squared: tau_sq,
         random_intercepts: best.u,

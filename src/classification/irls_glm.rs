@@ -185,15 +185,17 @@ impl GlmFamily {
         )
     }
 
+    /// Normalize before squaring so severity units cannot overflow both squares.
     #[inline]
-    pub(crate) fn variance_fn(self, mui: f64) -> f64 {
+    pub(crate) fn pearson_residual(self, y: f64, mu: f64) -> f64 {
+        let diff = y - mu;
         match self {
-            Self::Poisson | Self::QuasiPoisson => mui,
-            Self::Gamma => mui * mui,
-            Self::Tweedie { power } => mui.powf(power),
-            Self::NegativeBinomial { alpha } => mui + alpha * mui * mui,
-            Self::Binomial => (mui * (1.0 - mui)).max(1e-12),
-            Self::InverseGaussian => mui * mui * mui,
+            Self::Poisson | Self::QuasiPoisson => diff / mu.sqrt(),
+            Self::Gamma => diff / mu,
+            Self::Tweedie { power } => diff / mu.powf(0.5 * power),
+            Self::NegativeBinomial { alpha } => (diff / mu.sqrt()) / (1.0 + alpha * mu).sqrt(),
+            Self::Binomial => diff / (mu * (1.0 - mu)).max(1e-12).sqrt(),
+            Self::InverseGaussian => (diff / mu) / mu.sqrt(),
         }
     }
 }
@@ -205,7 +207,7 @@ pub struct GlmOptions {
     pub max_iter: usize,
     /// Convergence tolerance (default `1e-9`). IRLS stops when the relative change in
     /// (penalized) deviance `|D - D_old| / (|D| + 0.1) < tol` (R `glm.fit`) or, secondarily,
-    /// when `max_j |beta_new[j] - beta[j]| <= tol`.
+    /// when both the largest coefficient change and largest active predictor change are at most `tol`.
     pub tol: f64,
     /// Optional L2 (Ridge) penalty `lambda >= 0` added to `(X^T W X)` diagonal for
     /// credibility-shrunk commercial relativities (default `0.0`).
@@ -232,7 +234,7 @@ impl GlmOptions {
         self
     }
 
-    /// Set the convergence tolerance (relative deviance change / absolute coefficient change).
+    /// Set the convergence tolerance (relative deviance change or small coefficient and predictor changes).
     pub const fn with_tol(mut self, tol: f64) -> Self {
         self.tol = tol;
         self
@@ -711,9 +713,9 @@ fn penalized_deviance(
     penalize_intercept: bool,
 ) -> f64 {
     let mut dev = 0.0;
-    for i in 0..y.len() {
-        if weights[i] > 0.0 {
-            dev += weights[i] * family.unit_deviance(y[i], mu[i]);
+    for ((&yi, &wi), &mui) in y.iter().zip(weights).zip(mu) {
+        if wi > 0.0 {
+            dev += wi * family.unit_deviance(yi, mui);
         }
     }
     if ridge_lambda > 0.0 {
@@ -721,6 +723,28 @@ fn penalized_deviance(
         dev += ridge_lambda * beta.iter().skip(start).map(|b| b * b).sum::<f64>();
     }
     dev
+}
+
+fn qr_rows(n: usize, p: usize, ridge: bool) -> Result<usize, PricingError> {
+    let rows = n
+        .checked_add(if ridge { p } else { 0 })
+        .ok_or(PricingError::OutOfBounds("QR row count overflow"))?;
+    if rows
+        .checked_mul(p)
+        .and_then(|len| std::alloc::Layout::array::<f64>(len).ok())
+        .is_none()
+    {
+        return Err(PricingError::OutOfBounds(
+            "QR workspace dimensions overflow",
+        ));
+    }
+    Ok(rows)
+}
+
+fn linear_predictor(row: &[f64], beta: &[f64], offset: f64) -> f64 {
+    row.iter()
+        .zip(beta)
+        .fold(offset, |eta, (&x, &b)| eta + x * b)
 }
 
 /// IRLS core; `deviance_trace` (when `Some`) records the accepted penalized deviance per iteration.
@@ -777,10 +801,12 @@ fn fit_glm_irls_impl(
     }
 
     let mut active_samples = 0usize;
-    for i in 0..n_samples {
-        let yi = y[i];
-        let wi = weights[i];
-        let oi = offsets[i];
+    let samples = y
+        .iter()
+        .zip(weights)
+        .zip(offsets)
+        .map(|((&y, &w), &offset)| (y, w, offset));
+    for (yi, wi, oi) in samples.clone() {
         if !yi.is_finite() || !wi.is_finite() || !oi.is_finite() {
             return Err(PricingError::InvalidParameter(
                 "y, weights, and offsets must be finite",
@@ -833,41 +859,39 @@ fn fit_glm_irls_impl(
         ));
     }
 
+    // The core QR workspace contains both the augmented design and p × p factors.
+    // n_aug >= p for an unpenalized fit by the rank check, and by construction for ridge.
+    let n_aug = qr_rows(n_samples, n_features, options.ridge_lambda > 0.0)?;
+
     // Standard R glm.fit initialization (mustart).
     let mut mu = vec![0.0; n_samples];
     let mut eta = vec![0.0; n_samples];
-    for i in 0..n_samples {
-        if weights[i] <= 0.0 {
+    for ((&yi, &wi), (m, e)) in y.iter().zip(weights).zip(mu.iter_mut().zip(&mut eta)) {
+        if wi == 0.0 {
             continue;
         }
-        let mu0 = match family {
-            GlmFamily::Binomial => f64::midpoint(y[i], 0.5),
-            GlmFamily::Gamma | GlmFamily::InverseGaussian => y[i].max(1e-6),
-            _ => y[i].max(0.1),
+        *m = match family {
+            GlmFamily::Binomial => f64::midpoint(yi, 0.5),
+            GlmFamily::Gamma | GlmFamily::InverseGaussian => yi.max(1e-6),
+            _ => yi.max(0.1),
         };
-        mu[i] = mu0;
-        eta[i] = match family {
-            GlmFamily::Binomial => (mu0 / (1.0 - mu0)).ln(),
-            _ => mu0.ln(),
+        *e = match family {
+            GlmFamily::Binomial => (*m / (1.0 - *m)).ln(),
+            _ => m.ln(),
         };
     }
 
-    // Pre-transpose design matrix into column-major layout once so every Householder QR
-    // step operates on contiguous column slices without squaring the condition number.
-    let mut x_cm = vec![0.0; n_samples * n_features];
-    for i in 0..n_samples {
-        let row = &design_matrix[i * n_features..(i + 1) * n_features];
-        for j in 0..n_features {
-            x_cm[j * n_samples + i] = row[j];
+    // Transpose once for contiguous columns in Householder QR.
+    let mut x_cm = vec![0.0; design_matrix.len()];
+    for (j, column) in x_cm.chunks_exact_mut(n_samples).enumerate() {
+        for (entry, &value) in column
+            .iter_mut()
+            .zip(design_matrix.iter().skip(j).step_by(n_features))
+        {
+            *entry = value;
         }
     }
 
-    let n_aug = n_samples
-        + if options.ridge_lambda > 0.0 {
-            n_features
-        } else {
-            0
-        };
     let mut beta = vec![0.0; n_features];
     let mut beta_new = vec![0.0; n_features];
     let mut w_irls = vec![0.0; n_samples];
@@ -879,31 +903,27 @@ fn fit_glm_irls_impl(
     let mut dev_old = f64::INFINITY;
     let mut last_eta_step = 0.0_f64;
 
+    let rows = design_matrix.chunks_exact(n_features);
     let update_linear_predictor = |beta: &[f64], eta: &mut [f64], mu: &mut [f64]| {
-        for i in 0..n_samples {
-            let mut line = offsets[i];
-            let row = &design_matrix[i * n_features..(i + 1) * n_features];
-            for j in 0..n_features {
-                line += row[j] * beta[j];
-            }
-            eta[i] = line;
-            mu[i] = family.inverse_link(line);
+        for ((row, &offset), (e, m)) in rows.clone().zip(offsets).zip(eta.iter_mut().zip(mu)) {
+            *e = linear_predictor(row, beta, offset);
+            *m = family.inverse_link(*e);
         }
     };
 
     while iter < options.max_iter {
         iter += 1;
 
-        for i in 0..n_samples {
-            let wi = weights[i];
-            if wi <= 0.0 {
-                w_irls[i] = 0.0;
-                z[i] = 0.0;
-                continue;
+        let predictors = eta.iter().zip(&mu);
+        let working = w_irls.iter_mut().zip(&mut z);
+        for (((yi, wi, oi), (&e, &m)), (weight, response)) in
+            samples.clone().zip(predictors).zip(working)
+        {
+            // Inactive rows retain zero weight and response throughout.
+            if wi > 0.0 {
+                *weight = family.irls_weight(wi, m);
+                *response = family.working_response(e, oi, yi, m);
             }
-            let mui = mu[i];
-            w_irls[i] = family.irls_weight(wi, mui);
-            z[i] = family.working_response(eta[i], offsets[i], y[i], mui);
         }
 
         weighted_least_squares_qr_ridge_cm_beta_into(
@@ -946,8 +966,8 @@ fn fit_glm_irls_impl(
                 ));
             }
             halvings += 1;
-            for j in 0..n_features {
-                beta_new[j] = f64::midpoint(beta_new[j], beta[j]);
+            for (new, &old) in beta_new.iter_mut().zip(&beta) {
+                *new = f64::midpoint(*new, old);
             }
             update_linear_predictor(&beta_new, &mut eta, &mut mu);
             dev_new = penalized_deviance(
@@ -967,32 +987,30 @@ fn fit_glm_irls_impl(
             trace.push(dev_new);
         }
 
-        let mut max_change = 0.0;
-        for j in 0..n_features {
-            let change = (beta_new[j] - beta[j]).abs();
-            if change > max_change {
-                max_change = change;
-            }
-        }
-
-        if iter > 1 && (dev_rel_change < options.tol || max_change <= options.tol) {
-            converged = true;
-            // Scale-free drift measure: largest per-iteration change of an active eta_i.
-            last_eta_step = (0..n_samples)
-                .filter(|&i| weights[i] > 0.0)
-                .map(|i| {
-                    let row = &design_matrix[i * n_features..(i + 1) * n_features];
+        let small_coefficients = beta_new
+            .iter()
+            .zip(&beta)
+            .all(|(new, old)| (new - old).abs() <= options.tol);
+        if iter > 1 && (dev_rel_change < options.tol || small_coefficients) {
+            // Small coefficients alone do not imply a small change on a rescaled design.
+            last_eta_step = rows
+                .clone()
+                .zip(weights)
+                .filter(|&(_, &weight)| weight > 0.0)
+                .map(|(row, _)| {
                     row.iter()
-                        .zip(beta_new.iter().zip(beta.iter()))
+                        .zip(beta_new.iter().zip(&beta))
                         .map(|(&x, (&bn, &bo))| x * (bn - bo))
                         .sum::<f64>()
                         .abs()
                 })
                 .fold(0.0_f64, f64::max);
-            beta.copy_from_slice(&beta_new);
+            converged = dev_rel_change < options.tol || last_eta_step <= options.tol;
+        }
+        std::mem::swap(&mut beta, &mut beta_new);
+        if converged {
             break;
         }
-        beta.copy_from_slice(&beta_new);
     }
 
     if !converged {
@@ -1005,29 +1023,22 @@ fn fit_glm_irls_impl(
     let mut deviance = 0.0;
     let mut pearson_chi2 = 0.0;
 
-    for i in 0..n_samples {
-        let wi = weights[i];
-        if wi <= 0.0 {
-            w_irls[i] = 0.0;
+    let mut mu_on_boundary = false;
+    for ((&yi, &wi), (&mui, weight)) in y.iter().zip(weights).zip(mu.iter().zip(&mut w_irls)) {
+        if wi == 0.0 {
             continue;
         }
-        let yi = y[i];
-        let mui = mu[i];
-        w_irls[i] = family.irls_weight(wi, mui);
+        *weight = family.irls_weight(wi, mui);
         deviance += wi * family.unit_deviance(yi, mui);
-        let diff = yi - mui;
-        pearson_chi2 += wi * (diff * diff) / family.variance_fn(mui);
-    }
-
-    let mu_on_boundary = (0..n_samples).any(|i| {
-        weights[i] > 0.0
-            && match family {
-                GlmFamily::Binomial => {
-                    mu[i] <= BINOMIAL_BOUNDARY_EPS || mu[i] >= 1.0 - BINOMIAL_BOUNDARY_EPS
-                }
-                _ => mu[i] <= LOG_LINK_BOUNDARY_MU,
+        let residual = family.pearson_residual(yi, mui);
+        pearson_chi2 += wi * residual * residual;
+        mu_on_boundary |= match family {
+            GlmFamily::Binomial => {
+                mui <= BINOMIAL_BOUNDARY_EPS || mui >= 1.0 - BINOMIAL_BOUNDARY_EPS
             }
-    });
+            _ => mui <= LOG_LINK_BOUNDARY_MU,
+        };
+    }
     let separation_suspected = mu_on_boundary || last_eta_step > SEPARATION_STEP_THRESHOLD;
 
     let df_residual = active_samples.saturating_sub(n_features);
@@ -1046,10 +1057,15 @@ fn fit_glm_irls_impl(
         options.penalize_intercept,
         &mut qr_ws,
     )?;
-    let mut standard_errors = vec![0.0; n_features];
-    for j in 0..n_features {
-        let var = dispersion * inv_xtwx[j * n_features + j];
-        standard_errors[j] = if var > 0.0 { var.sqrt() } else { 0.0 };
+    let standard_errors: Vec<_> = inv_xtwx
+        .iter()
+        .step_by(n_features + 1)
+        .map(|var| dispersion.sqrt() * var.sqrt())
+        .collect();
+    if !dispersion.is_finite() || standard_errors.iter().any(|se| !se.is_finite()) {
+        return Err(PricingError::NonConvergence(
+            "GLM dispersion or standard errors are not finite",
+        ));
     }
 
     Ok(GlmResult {
@@ -1097,11 +1113,10 @@ pub fn predict_glm(
     }
 
     let mut preds = Vec::with_capacity(n_samples);
-    for i in 0..n_samples {
-        let mut eta = offsets[i];
-        let row = &design_matrix[i * n_features..(i + 1) * n_features];
-        for j in 0..n_features {
-            eta += row[j] * coefficients[j];
+    for (row, &offset) in design_matrix.chunks_exact(n_features).zip(offsets) {
+        let eta = linear_predictor(row, coefficients, offset);
+        if !eta.is_finite() {
+            return Err(PricingError::OutOfBounds("non-finite GLM linear predictor"));
         }
         preds.push(family.inverse_link(eta));
     }
@@ -1223,6 +1238,15 @@ pub fn select_tweedie_power(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ridge_workspace_rejects_impossible_layouts_before_allocation() {
+        assert_eq!(qr_rows(2, 4, true).unwrap(), 6);
+        assert!(qr_rows(usize::MAX, 1, true).is_err());
+        assert!(qr_rows(1, usize::MAX / 2, true).is_err());
+        let columns = 1_usize << (usize::BITS / 2 - 1);
+        assert!(qr_rows(1, columns, true).is_err());
+    }
 
     /// Gamma log-link severity fit with a poor (`mustart = y`) start and widely spread
     /// responses: the accepted deviance sequence must be non-increasing.

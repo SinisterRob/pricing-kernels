@@ -54,23 +54,31 @@ pub fn weighted_gini_index(
         ));
     }
 
-    let mut total_exp = 0.0;
-    let mut total_loss = 0.0;
-    for i in 0..n {
-        if !exposures[i].is_finite()
-            || !actual_losses[i].is_finite()
-            || !predicted_pure_premium[i].is_finite()
-        {
+    let mut rows = Vec::with_capacity(n);
+    for ((&exposure, &loss), &premium) in exposures
+        .iter()
+        .zip(actual_losses)
+        .zip(predicted_pure_premium)
+    {
+        if !exposure.is_finite() || !loss.is_finite() || !premium.is_finite() {
             return Err(PricingError::InvalidParameter("Gini inputs must be finite"));
         }
-        if !(exposures[i] > 0.0) || !(actual_losses[i] >= 0.0) {
+        if exposure <= 0.0 || loss < 0.0 {
             return Err(PricingError::InvalidParameter(
                 "exposures must be > 0 and actual_losses must be >= 0",
             ));
         }
-        total_exp += exposures[i];
-        total_loss += actual_losses[i];
+        rows.push((premium, exposure, loss));
     }
+    // Sum in a reproducible order, including within ties. Using the same order for
+    // totals and cumulative amounts also keeps the final Lorenz point at (1, 1).
+    rows.sort_unstable_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then_with(|| a.2.total_cmp(&b.2))
+    });
+    let total_exp: f64 = rows.iter().map(|&(_, exposure, _)| exposure).sum();
+    let total_loss: f64 = rows.iter().map(|&(_, _, loss)| loss).sum();
     if !total_exp.is_finite() || !(total_exp > 0.0) {
         return Err(PricingError::OutOfBounds(
             "total exposures overflowed or is non-positive",
@@ -81,9 +89,6 @@ pub fn weighted_gini_index(
             "total actual_losses must be finite and positive for Lorenz/Gini calculation",
         ));
     }
-
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| predicted_pure_premium[a].total_cmp(&predicted_pure_premium[b]));
 
     let mut curve = Vec::with_capacity(n + 1);
     curve.push(LorenzCurvePoint {
@@ -97,17 +102,11 @@ pub fn weighted_gini_index(
     let mut prev_x = 0.0;
     let mut prev_y = 0.0;
 
-    let mut i = 0usize;
-    while i < n {
-        let mut j = i + 1;
-        while j < n
-            && (predicted_pure_premium[order[j]] - predicted_pure_premium[order[i]]).abs() <= 1e-15
-        {
-            j += 1;
-        }
-        for idx in i..j {
-            cum_exp += exposures[order[idx]];
-            cum_loss += actual_losses[order[idx]];
+    // An absolute tolerance would change the ranking with currency units.
+    for tied in rows.chunk_by(|a, b| a.0 == b.0) {
+        for &(_, exposure, loss) in tied {
+            cum_exp += exposure;
+            cum_loss += loss;
         }
         let x = cum_exp / total_exp;
         let y = cum_loss / total_loss;
@@ -118,7 +117,6 @@ pub fn weighted_gini_index(
         });
         prev_x = x;
         prev_y = y;
-        i = j;
     }
 
     Ok(GiniResult {
@@ -152,6 +150,8 @@ pub struct DoubleLiftBucket {
 /// least one observation, so exactly `n_buckets` non-empty buckets are returned. Requesting
 /// more buckets than observations is an error ([`PricingError::InvalidParameter`]) rather
 /// than silently returning fewer buckets.
+/// Equal ratios retain input order. An unrepresentable ratio or bucket mean, including a
+/// positive mean rounded to zero by underflow, returns [`PricingError::OutOfBounds`].
 pub fn double_lift_chart(
     exposures: &[f64],
     actual_losses: &[f64],
@@ -177,31 +177,38 @@ pub fn double_lift_chart(
     }
 
     let mut total_exp = 0.0;
-    let mut ratios = Vec::with_capacity(n);
-    for i in 0..n {
-        if !exposures[i].is_finite()
-            || !actual_losses[i].is_finite()
-            || !pred_a[i].is_finite()
-            || !pred_b[i].is_finite()
-            || !(exposures[i] > 0.0)
-            || !(pred_a[i] > 0.0)
-            || !(pred_b[i] > 0.0)
-            || !(actual_losses[i] >= 0.0)
+    let mut rows = Vec::with_capacity(n);
+    for (((&exposure, &loss), &a), &b) in
+        exposures.iter().zip(actual_losses).zip(pred_a).zip(pred_b)
+    {
+        if !exposure.is_finite()
+            || !loss.is_finite()
+            || !a.is_finite()
+            || !b.is_finite()
+            || exposure <= 0.0
+            || a <= 0.0
+            || b <= 0.0
+            || loss < 0.0
         {
             return Err(PricingError::InvalidParameter(
                 "exposures and predictions must be finite and positive, actual_losses >= 0",
             ));
         }
-        total_exp += exposures[i];
-        ratios.push(pred_b[i] / pred_a[i]);
+        total_exp += exposure;
+        let ratio = b / a;
+        if !total_exp.is_finite() || !ratio.is_finite() || ratio == 0.0 {
+            return Err(PricingError::OutOfBounds(
+                "double-lift exposure or ratio outside floating-point range",
+            ));
+        }
+        rows.push((ratio, exposure, loss, a, b));
     }
 
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| ratios[a].total_cmp(&ratios[b]));
-
+    // A tie may span buckets, so preserve input order for equal ratios.
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut remaining = rows.as_slice();
     let mut buckets = Vec::with_capacity(n_buckets);
     let bucket_target = total_exp / (n_buckets as f64);
-    let mut idx = 0usize;
 
     for b in 0..n_buckets {
         let mut b_exp = 0.0;
@@ -210,36 +217,50 @@ pub fn double_lift_chart(
         let mut b_b = 0.0;
         let mut b_ratio_sum = 0.0;
 
-        let target_cum = if b + 1 == n_buckets {
-            f64::INFINITY
-        } else {
-            bucket_target
-        };
-
-        // Observations that must be left so every later bucket gets at least one.
+        // Reserve one row per later bucket. The last bucket takes the entire tail.
         let reserve = n_buckets - b - 1;
-        while idx < n {
-            let k = order[idx];
-            if b_exp > 0.0 && (b_exp + 0.5 * exposures[k] > target_cum || n - idx <= reserve) {
+        while let Some((&(ratio, exposure, loss, model_a, model_b), rest)) = remaining.split_first()
+        {
+            if rest.len() < reserve
+                || (reserve > 0 && b_exp > 0.0 && b_exp + 0.5 * exposure > bucket_target)
+            {
                 break;
             }
-            b_exp += exposures[k];
-            b_actual += actual_losses[k];
-            b_a += exposures[k] * pred_a[k];
-            b_b += exposures[k] * pred_b[k];
-            b_ratio_sum += exposures[k] * ratios[k];
-            idx += 1;
+            b_exp += exposure;
+            b_actual += loss;
+            b_a += exposure * model_a;
+            b_b += exposure * model_b;
+            b_ratio_sum += exposure * ratio;
+            remaining = rest;
         }
 
         // `b_exp > 0`: every bucket takes at least one positive-exposure observation.
-        buckets.push(DoubleLiftBucket {
+        let bucket = DoubleLiftBucket {
             bucket: b,
             exposure: b_exp,
             actual_pure_premium: b_actual / b_exp,
             model_a_pure_premium: b_a / b_exp,
             model_b_pure_premium: b_b / b_exp,
             mean_ratio_b_to_a: b_ratio_sum / b_exp,
-        });
+        };
+        if ![
+            bucket.actual_pure_premium,
+            bucket.model_a_pure_premium,
+            bucket.model_b_pure_premium,
+            bucket.mean_ratio_b_to_a,
+        ]
+        .iter()
+        .all(|x| x.is_finite())
+            || bucket.model_a_pure_premium == 0.0
+            || bucket.model_b_pure_premium == 0.0
+            || bucket.mean_ratio_b_to_a == 0.0
+            || (b_actual > 0.0 && bucket.actual_pure_premium == 0.0)
+        {
+            return Err(PricingError::OutOfBounds(
+                "double-lift bucket outside floating-point range",
+            ));
+        }
+        buckets.push(bucket);
     }
 
     Ok(buckets)
@@ -303,12 +324,10 @@ fn fixed_dispersion_log_lik(family: GlmFamily, yi: f64, mui: f64, wi: f64) -> f6
 /// Gamma or Inverse Gaussian log-likelihood at dispersion `phi` (row dispersion `phi / w_i`).
 fn severity_log_lik(family: GlmFamily, y: &[f64], mu: &[f64], w: &[f64], phi: f64) -> f64 {
     let mut ll = 0.0;
-    for i in 0..y.len() {
-        let wi = w[i];
+    for ((&yi, &mui), &wi) in y.iter().zip(mu).zip(w) {
         if wi <= 0.0 {
             continue;
         }
-        let (yi, mui) = (y[i], mu[i]);
         let phi_i = phi / wi;
         ll += if family == GlmFamily::Gamma {
             let shape = 1.0 / phi_i;
@@ -317,8 +336,10 @@ fn severity_log_lik(family: GlmFamily, y: &[f64], mu: &[f64], w: &[f64], phi: f6
         } else {
             // Inverse Gaussian.
             let ratio = (yi - mui) / mui;
-            -0.5 * (std::f64::consts::TAU * phi_i * yi * yi * yi).ln()
-                - ratio * ratio / (2.0 * phi_i * yi)
+            -0.5 * (std::f64::consts::TAU.ln()
+                + phi_i.ln()
+                + 3.0 * yi.ln()
+                + ratio * ratio / (phi_i * yi))
         };
     }
     ll
@@ -369,10 +390,7 @@ pub fn glm_information_criteria(
     let mut n_active = 0usize;
     let mut fixed_ll = 0.0;
 
-    for i in 0..n {
-        let yi = y[i];
-        let mui = mu[i];
-        let wi = weights[i];
+    for ((&yi, &mui), &wi) in y.iter().zip(mu).zip(weights) {
         if !yi.is_finite() || !mui.is_finite() || !wi.is_finite() || wi < 0.0 {
             return Err(PricingError::InvalidParameter(
                 "y, mu, and weights must be finite with weights >= 0",
@@ -406,8 +424,8 @@ pub fn glm_information_criteria(
         }
         n_active += 1;
         deviance += wi * family.unit_deviance(yi, mui);
-        let diff = yi - mui;
-        pearson_chi2 += wi * (diff * diff) / family.variance_fn(mui);
+        let residual = family.pearson_residual(yi, mui);
+        pearson_chi2 += wi * residual * residual;
         if !family.has_free_dispersion() {
             fixed_ll += fixed_dispersion_log_lik(family, yi, mui, wi);
         }
@@ -472,6 +490,14 @@ pub fn glm_information_criteria(
     let aic = -2.0 * log_likelihood + 2.0 * k;
     let bic = -2.0 * log_likelihood + n_eff.ln() * k;
 
+    if ![aic, bic, pearson_chi2, scaled_deviance]
+        .iter()
+        .all(|v| v.is_finite())
+    {
+        return Err(PricingError::OutOfBounds(
+            "GLM diagnostics exceed floating-point range",
+        ));
+    }
     Ok(InformationCriteria {
         scaled_deviance,
         pearson_chi2,
@@ -480,6 +506,13 @@ pub fn glm_information_criteria(
         aic,
         bic,
     })
+}
+
+#[derive(Clone, Copy, Default)]
+struct VifColumn {
+    scale: f64,
+    mean: f64,
+    norm: f64,
 }
 
 /// Compute Variance Inflation Factors (VIF) for non-constant predictor columns of a
@@ -508,72 +541,70 @@ pub fn variance_inflation_factors(
         ));
     }
 
-    let nf = n_samples as f64;
-    let mut means = vec![0.0; n_features];
-    for i in 0..n_samples {
-        let row = &predictors[i * n_features..(i + 1) * n_features];
-        for j in 0..n_features {
-            means[j] += row[j];
+    // Centered columns span at most n_samples - 1 dimensions. Reject
+    // impossible ranks before allocating the square correlation matrix.
+    if n_features >= n_samples {
+        return Err(PricingError::SingularMatrix(
+            "VIF requires fewer predictors than samples",
+        ));
+    }
+    // Scale before summation. A finite column can overflow its raw mean or norm.
+    // Keep the entire calculation in scaled units, including small subnormals.
+    let rows = predictors.chunks_exact(n_features);
+    let mut columns = vec![VifColumn::default(); n_features];
+    for row in rows.clone() {
+        for (column, &value) in columns.iter_mut().zip(row) {
+            column.scale = column.scale.max(value.abs());
         }
     }
-    for m in &mut means {
-        *m /= nf;
+    if columns.iter().any(|col| col.scale == 0.0) {
+        return Err(PricingError::SingularMatrix("constant zero column in VIF"));
     }
-
-    // Scale-normalize per feature before squaring to prevent overflow on large-magnitude predictors.
-    let mut scales = vec![0.0_f64; n_features];
-    for i in 0..n_samples {
-        let row = &predictors[i * n_features..(i + 1) * n_features];
-        for j in 0..n_features {
-            let d = (row[j] - means[j]).abs();
-            if d > scales[j] {
-                scales[j] = d;
-            }
+    for row in rows.clone() {
+        for (column, &value) in columns.iter_mut().zip(row) {
+            column.mean += value / column.scale;
         }
     }
-    let mut stds = vec![0.0; n_features];
-    for i in 0..n_samples {
-        let row = &predictors[i * n_features..(i + 1) * n_features];
-        for j in 0..n_features {
-            if scales[j] > 0.0 {
-                let d = (row[j] - means[j]) / scales[j];
-                stds[j] += d * d;
-            }
+    for column in &mut columns {
+        column.mean /= n_samples as f64;
+    }
+    for row in rows.clone() {
+        for (column, &value) in columns.iter_mut().zip(row) {
+            let centered = value / column.scale - column.mean;
+            column.norm += centered * centered;
         }
     }
-    for j in 0..n_features {
-        let s = stds[j].sqrt() * scales[j];
-        if !s.is_finite() || s <= 1e-14 * means[j].abs().max(1.0) {
+    for column in &mut columns {
+        column.norm = column.norm.sqrt();
+        if column.norm <= 1e-14 * column.mean.abs() {
             return Err(PricingError::SingularMatrix(
-                "constant or non-finite predictor column encountered in VIF (exclude intercept column)",
+                "constant predictor column encountered in VIF (exclude intercept column)",
             ));
         }
-        stds[j] = s;
     }
     if n_features == 1 {
         return Ok(vec![1.0]);
     }
 
     let mut corr = vec![0.0; n_features * n_features];
-    for i in 0..n_samples {
-        let row = &predictors[i * n_features..(i + 1) * n_features];
-        for j in 0..n_features {
-            let zj = (row[j] - means[j]) / stds[j];
-            for k in 0..=j {
-                let zk = (row[k] - means[k]) / stds[k];
-                corr[j * n_features + k] += zj * zk;
+    let mut z = vec![0.0; n_features];
+    for row in rows {
+        for ((value, &x), col) in z.iter_mut().zip(row).zip(&columns) {
+            *value = (x / col.scale - col.mean) / col.norm;
+        }
+        for (target, &a) in corr.chunks_exact_mut(n_features).zip(&z) {
+            for (entry, &b) in target.iter_mut().zip(&z) {
+                *entry += a * b;
             }
         }
     }
-    for j in 0..n_features {
-        corr[j * n_features + j] = 1.0;
-        for k in 0..j {
-            corr[k * n_features + j] = corr[j * n_features + k];
-        }
+    for d in corr.iter_mut().step_by(n_features + 1) {
+        *d = 1.0;
     }
-
     let inv_corr = cholesky_invert(&corr, n_features)?;
-    Ok((0..n_features)
-        .map(|j| inv_corr[j * n_features + j].max(1.0))
+    Ok(inv_corr
+        .iter()
+        .step_by(n_features + 1)
+        .map(|v| v.max(1.0))
         .collect())
 }

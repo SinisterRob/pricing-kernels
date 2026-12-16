@@ -39,11 +39,11 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Clippy (default features, forbid unsafe_code)
-        run: cargo clippy --all-targets --no-default-features -- -D warnings
+        run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
       - name: Clippy (all features)
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Clippy (library panic/unwrap/expect-free gate)
-        run: cargo clippy --lib --all-features -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic
+        run: cargo clippy --locked --lib --all-features -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic
 
   test:
     name: Test (${{ matrix.os }})
@@ -58,16 +58,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Test (default features)
-        run: cargo test --all-targets --no-default-features
+        run: cargo test --locked --all-targets --no-default-features
       - name: Test (all features)
-        run: cargo test --all-targets --all-features
+        run: cargo test --locked --all-targets --all-features
       - name: Doctests
-        run: cargo test --doc --all-features
+        run: cargo test --locked --doc --all-features
       - name: Example smoke tests
         shell: bash
         run: |
-          cargo run --example rate_indication > /dev/null
-          cargo run --example commercial_xl_pricing > /dev/null
+          cargo run --locked --example rate_indication > /dev/null
+          cargo run --locked --example commercial_xl_pricing > /dev/null
 
   msrv:
     name: MSRV (1.97)
@@ -82,11 +82,11 @@ jobs:
         with:
           key: msrv-1.97
       - name: Check library, tests, examples, and benchmarks (default features)
-        run: cargo check --lib --tests --examples --benches --no-default-features
+        run: cargo check --locked --lib --tests --examples --benches --no-default-features
       - name: Check library, tests, examples, and benchmarks (all features)
-        run: cargo check --lib --tests --examples --benches --all-features
+        run: cargo check --locked --lib --tests --examples --benches --all-features
       - name: Unit tests on MSRV
-        run: cargo test --lib
+        run: cargo test --locked --lib
 
   docs:
     name: Rustdoc
@@ -97,7 +97,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build docs with warnings denied
-        run: cargo doc --no-deps --all-features
+        run: cargo doc --locked --no-deps --all-features
         env:
           RUSTDOCFLAGS: "-D warnings"
 
@@ -115,7 +115,7 @@ jobs:
           node-version: "22"
       - uses: Swatinem/rust-cache@v2
       - name: Build wasm32 release binary
-        run: cargo build --release --target wasm32-unknown-unknown --features wasm
+        run: cargo build --locked --release --target wasm32-unknown-unknown --features wasm
       - name: Smoke-test WASM C-ABI exports
         run: node scripts/wasm-smoke.mjs target/wasm32-unknown-unknown/release/pricing_kernels.wasm
 
@@ -165,7 +165,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Check release benchmarks compile
-        run: cargo check --benches --release
+        run: cargo check --locked --benches --release
 
   ci-pass:
     name: CI Pass

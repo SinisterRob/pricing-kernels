@@ -340,13 +340,12 @@ where
                 pts[2] = xc;
                 vals[2] = fc;
             } else {
-                // Shrink toward best vertex
-                for i in 1..3 {
-                    pts[i] = [
-                        f64::midpoint(pts[0][0], pts[i][0]),
-                        f64::midpoint(pts[0][1], pts[i][1]),
-                    ];
-                    vals[i] = f(pts[i]);
+                // Keep each moved vertex paired with its objective value.
+                let [best, rest @ ..] = &mut pts;
+                let [_, costs @ ..] = &mut vals;
+                for (point, cost) in rest.iter_mut().zip(costs) {
+                    *point = [best[0].midpoint(point[0]), best[1].midpoint(point[1])];
+                    *cost = f(*point);
                 }
             }
         }
@@ -600,9 +599,11 @@ where
     let mut face_hit: Option<([f64; 2], f64)> = None;
     for d in BOUNDARY_RAY_DIRECTIONS {
         // Largest t >= 0 with |best_j + t d_j| <= LOG_PARAM_BOUND for all j.
-        let t = (0..2)
-            .filter(|&j| d[j] != 0.0)
-            .map(|j| (LOG_PARAM_BOUND * d[j].signum() - best[j]) / d[j])
+        let t = best
+            .into_iter()
+            .zip(d)
+            .filter(|&(_, direction)| direction != 0.0)
+            .map(|(value, direction)| LOG_PARAM_BOUND - value * direction)
             .fold(f64::INFINITY, f64::min);
         if !(t > 0.0) || !t.is_finite() {
             continue;
@@ -721,4 +722,29 @@ pub fn fit_best_severity(
     }
     results.sort_by(|a, b| a.aic.total_cmp(&b.aic));
     Ok(results)
+}
+
+#[cfg(test)]
+mod simplex_tests {
+    use super::{LOG_PARAM_BOUND, boundary_ray_probe, nelder_mead_2d};
+
+    #[test]
+    fn a_diagonal_limit_is_detected_at_the_first_face() {
+        let target = [LOG_PARAM_BOUND, 1. - LOG_PARAM_BOUND];
+        let objective = |point| if point == target { 0.5 } else { 2.0 };
+        let best = boundary_ray_probe([2., -1.], 1., 1e-8, objective);
+        assert_eq!(best, (target, 0.5));
+    }
+
+    #[test]
+    fn shrink_reevaluates_both_vertices_and_preserves_the_best() {
+        let probes = std::cell::RefCell::new(Vec::new());
+        let result = nelder_mead_2d([1., 2.], [4., 6.], 1, 1e-8, |point| {
+            probes.borrow_mut().push(point);
+            // A flat objective forces reflection and contraction to fail.
+            3.
+        });
+        assert_eq!(result, ([1., 2.], 3., 1, false));
+        assert!(probes.borrow().ends_with(&[[3., 2.], [1., 5.]]));
+    }
 }

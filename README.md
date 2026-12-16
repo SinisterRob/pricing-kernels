@@ -8,7 +8,9 @@
 
 `pricing-kernels` is a pure-Rust numerical library for prospective property and casualty ratemaking and underwriting-risk capital modeling. It covers classification ratemaking (minimum bias and IRLS/regularized GLMs), credibility, experience and retrospective rating, large deductibles, severity fitting and ILFs, exposure curves, trending, and aggregate catastrophe/underwriting risk.
 
-Every method is implemented from peer-reviewed actuarial literature ([`docs/SOURCES.md`](https://github.com/SinisterRob/pricing-kernels/blob/main/docs/SOURCES.md)) and verified against published CAS Exam 5 and Exam 8 benchmark problems ([`tests/source_benchmarks.rs`](https://github.com/SinisterRob/pricing-kernels/blob/main/tests/source_benchmarks.rs)). The crate depends only on [`actuarial-core`](https://crates.io/crates/actuarial-core) and `serde`, forbids `unsafe` code in default builds, carries no external BLAS or LAPACK dependencies, and compiles cleanly to `wasm32-unknown-unknown` (`--features wasm`).
+The [source guide](https://github.com/SinisterRob/pricing-kernels/blob/main/docs/SOURCES.md) links selected methods to actuarial literature. The [benchmark tests](https://github.com/SinisterRob/pricing-kernels/blob/main/tests/source_benchmarks.rs) combine worked examples, published results, and mathematical identities. The [pricing audit](https://github.com/SinisterRob/pricing-kernels/blob/main/.review/pricing-audit.md) records counterexamples, test scope, and remaining gaps.
+
+The crate depends only on [`actuarial-core`](https://crates.io/crates/actuarial-core) and `serde`, forbids `unsafe` code in default builds, carries no external BLAS or LAPACK dependencies, and compiles cleanly to `wasm32-unknown-unknown` (`--features wasm`).
 
 For loss development and reserve uncertainty, see [reserving-kernels](https://github.com/SinisterRob/reserving-kernels). Both libraries use [actuarial-core](https://github.com/SinisterRob/actuarial-core) for shared numerical routines.
 
@@ -128,6 +130,21 @@ fn main() -> Result<(), PricingError> {
 }
 ```
 
+## Where to start in the source
+
+Use `pricing_kernels::prelude::*` for the common functions and models. For a workflow that owns its inputs, start with a validated type at the crate root.
+
+| Starting data | Entry point | Next operation |
+| --- | --- | --- |
+| Rating observations | `DesignMatrix` | Fit a model with `GlmFit` |
+| Grouped losses and exposures | `CredibilityPanel` | Estimate Bühlmann–Straub credibility |
+| Severity and contract terms | `CommercialLayer`, `LayerTower` | Compute expected loss with participation |
+| Historical premium and loss periods | `RateIndicationSpec` | Compare loss-ratio and pure-premium indications |
+| Event losses or simulated years | `EventLossTable`, `YearLossTable` | Compute exceedance probabilities |
+| Aligned line losses | `ScenarioMatrix` | Allocate capital across lines |
+
+`actuarial-core` provides the linear algebra, special functions, quadrature, common severity integrals, compound Panjer and FFT calculations, and capital allocation engines. Pricing supplies contract terms, validates the inputs and outputs, and translates errors into `PricingError`. Pricing SD allocation treats scenarios as equally probable outcomes and uses population SD. The adapter rescales the multiplier passed to core, which uses sample SD.
+
 ## Modules
 
 | Area | Modules | Capabilities |
@@ -141,7 +158,7 @@ fn main() -> Result<(), PricingError> {
 
 ## Performance
 
-Single-threaded `--release` Criterion medians on an Intel Core i9-14900K (`rustc 1.97`, pure Rust, `#![forbid(unsafe_code)]`). Reproduce locally with `cargo bench --bench pricing_bench`.
+Historical single-threaded `--release` Criterion medians on an Intel Core i9-14900K (`rustc 1.97`, pure Rust, `#![forbid(unsafe_code)]`). Reproduce locally with `cargo bench --locked --bench pricing_bench`.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/SinisterRob/pricing-kernels/main/assets/benchmarks.svg" alt="pricing-kernels steady-state benchmark latency" width="100%" />
@@ -174,11 +191,18 @@ Single-threaded `--release` Criterion medians on an Intel Core i9-14900K (`rustc
 
 ## Running the Tests
 
+The checkout pins Rust 1.100.1 for development. The library supports Rust 1.97 or later. With cargo-nextest and Node installed, the following commands include the longer Monte Carlo test and exercise the compiled browser exports.
+
 ```bash
-cargo test --all-targets --all-features
-cargo test --doc --all-features
-cargo build --release --target wasm32-unknown-unknown --features wasm
+cargo nextest run --locked --all-features --run-ignored all
+cargo test --locked --doc --all-features
+cargo build --locked --release --target wasm32-unknown-unknown --features wasm
+node scripts/wasm-smoke.mjs
 ```
+
+The tests include independent model references in `tests/fixtures/pricing_oracles.json`. Cargo runs them offline once the Rust dependencies are cached. To regenerate the reference values with statsmodels 0.14.6 and NumPy 2.5.5, run `OPENBLAS_NUM_THREADS=1 python3 scripts/pricing-oracles.py`. The random-intercept GLMM uses a separate dense reference solver. Regenerate its fixtures with SciPy 1.17.1 and `OPENBLAS_NUM_THREADS=1 python3 scripts/glmm-oracle.py`. Review fixture changes before accepting a new reference.
+
+To measure the cost of pricing 16-layer towers and large aggregate grids, run `cargo bench --locked --bench pricing_bench -- numerical`. The [layer and GLMM review](https://github.com/SinisterRob/pricing-kernels/blob/main/.review/layers-glmm.md) records numerical checks and local timing results.
 
 ## Actuarial Standards
 

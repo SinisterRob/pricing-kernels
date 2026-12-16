@@ -4,6 +4,7 @@
 //! Reference: W. S. Jewell (1975), *"The Use of Collateral Data in Credibility Theory:
 //! A Hierarchical Model"*, *Giornale dell'Istituto Italiano degli Attuari*, Vol. 38, pp. 1–16.
 
+use super::buhlmann_straub::exposure_contrasts;
 use crate::error::PricingError;
 use serde::{Deserialize, Serialize};
 
@@ -186,15 +187,12 @@ pub fn jewell_hierarchical_credibility(
 
         let j_p = risk_w[p].len();
         if j_p >= 2 {
-            let mut sum_rel_sq = 0.0;
             let mut ss_between = 0.0;
             for j in 0..j_p {
-                let rel = risk_w[p][j] / wp_tot;
-                sum_rel_sq += rel * rel;
                 let d = risk_mean[p][j] - xp_w;
                 ss_between += risk_w[p][j] * d * d;
             }
-            let c_p = wp_tot * (1.0 - sum_rel_sq);
+            let c_p: f64 = exposure_contrasts(risk_w[p].iter().copied(), wp_tot).sum();
             v_num += ss_between - ((j_p - 1) as f64) * epv;
             v_den += c_p;
         }
@@ -248,15 +246,12 @@ pub fn jewell_hierarchical_credibility(
             .map(|(&zp, &mp)| zp * mp)
             .sum::<f64>()
             / z_grand;
-        let mut sum_rel_sq = 0.0;
         let mut ss_sect = 0.0;
         for p in 0..n_sectors {
-            let rel = sector_z_sum[p] / z_grand;
-            sum_rel_sq += rel * rel;
             let d = sector_z_mean[p] - mu_z;
             ss_sect += sector_z_sum[p] * d * d;
         }
-        let c_sect = z_grand * (1.0 - sum_rel_sq);
+        let c_sect: f64 = exposure_contrasts(sector_z_sum.iter().copied(), z_grand).sum();
         let a_est = if c_sect > 0.0 {
             ((ss_sect - ((n_sectors - 1) as f64) * v) / c_sect).max(0.0)
         } else {
@@ -273,15 +268,12 @@ pub fn jewell_hierarchical_credibility(
             .map(|(&wp, &mp)| wp * mp)
             .sum::<f64>()
             / w_grand;
-        let mut sum_rel_sq = 0.0;
         let mut ss_sect = 0.0;
         for p in 0..n_sectors {
-            let rel = sector_total_w[p] / w_grand;
-            sum_rel_sq += rel * rel;
             let d = sector_exp_mean[p] - mu_w;
             ss_sect += sector_total_w[p] * d * d;
         }
-        let c_sect = w_grand * (1.0 - sum_rel_sq);
+        let c_sect: f64 = exposure_contrasts(sector_total_w.iter().copied(), w_grand).sum();
         let a_est = if c_sect > 0.0 {
             ((ss_sect - ((n_sectors - 1) as f64) * epv) / c_sect).max(0.0)
         } else {

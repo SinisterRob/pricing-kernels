@@ -13,6 +13,7 @@
 
 use crate::error::PricingError;
 use crate::layers::SeverityDistribution;
+use actuarial_core::aggregate_loss as core_agg;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::TAU;
 
@@ -32,10 +33,8 @@ pub const AGGREGATE_GRID_TOLERANCE: f64 = 1e-6;
 /// Safety multiple applied to the estimated per-bin floating-point noise of the radix-2 FFT
 /// inversion before untilting.
 ///
-/// The per-bin noise in the tilted domain is estimated as
-/// `max(max_k |Im g_tilde_k|, log2(N) * f64::EPSILON * max_k |g_tilde_k|)` (the imaginary part
-/// of the inverse transform is exactly zero in exact arithmetic, so its magnitude measures the
-/// realized round-off; the second term is the standard `O(eps log2 N)` FFT error bound).
+/// Estimate tilted-domain noise as `log2(N) * f64::EPSILON * peak`, where
+/// `peak` is the largest tilted probability reconstructed from the core PMF.
 /// Untilting multiplies the noise at bin `k` by `exp(theta * k)` (Embrechts & Frei 2009, §3),
 /// so bins with `|g_k| <= FFT_ROUNDOFF_SAFETY_FACTOR * noise * exp(theta * k)` are set to `0`.
 pub const FFT_ROUNDOFF_SAFETY_FACTOR: f64 = 8.0;
@@ -129,56 +128,12 @@ impl FrequencyDistribution {
         })
     }
 
-    fn panjer_ab(self) -> (f64, f64) {
+    fn to_core(self) -> core_agg::FrequencyDistribution {
+        use core_agg::FrequencyDistribution as Frequency;
         match self {
-            Self::Poisson { lambda } => (0.0, lambda),
-            Self::Binomial { m, q } => {
-                let ratio = q / (1.0 - q);
-                (-ratio, ((m as f64) + 1.0) * ratio)
-            }
-            Self::NegativeBinomial { r, beta } => {
-                let a = beta / (1.0 + beta);
-                (a, (r - 1.0) * a)
-            }
-        }
-    }
-
-    /// Probability generating function `P_N(z)` evaluated at a real scalar `z`.
-    fn pgf_real(self, z: f64) -> f64 {
-        match self {
-            Self::Poisson { lambda } => (lambda * (z - 1.0)).exp(),
-            Self::Binomial { m, q } => (1.0 - q + q * z).powf(m as f64),
-            Self::NegativeBinomial { r, beta } => (1.0 - beta * (z - 1.0)).powf(-r),
-        }
-    }
-
-    /// Probability generating function `P_N(z)` evaluated at complex `z = (re, im)`.
-    fn pgf_complex(self, re: f64, im: f64) -> (f64, f64) {
-        match self {
-            Self::Poisson { lambda } => {
-                let x = lambda * (re - 1.0);
-                let y = lambda * im;
-                let ex = x.exp();
-                (ex * y.cos(), ex * y.sin())
-            }
-            Self::Binomial { m, q } => {
-                let wr = 1.0 - q + q * re;
-                let wi = q * im;
-                let r = wr.hypot(wi);
-                let theta = wi.atan2(wr);
-                let rm = r.powf(m as f64);
-                let ang = (m as f64) * theta;
-                (rm * ang.cos(), rm * ang.sin())
-            }
-            Self::NegativeBinomial { r, beta } => {
-                let wr = 1.0 - beta * (re - 1.0);
-                let wi = -beta * im;
-                let rad = wr.hypot(wi);
-                let theta = wi.atan2(wr);
-                let mag = rad.powf(-r);
-                let ang = -r * theta;
-                (mag * ang.cos(), mag * ang.sin())
-            }
+            Self::Poisson { lambda } => Frequency::poisson(lambda),
+            Self::Binomial { m, q } => Frequency::binomial(m, q),
+            Self::NegativeBinomial { r, beta } => Frequency::negative_binomial(r, beta),
         }
     }
 }
@@ -564,8 +519,10 @@ fn normalized_severity_pmf(severity_pmf: &[f64]) -> Result<Vec<f64>, PricingErro
 ///
 /// The recursion is exact on grid points `0..n_steps`; mass beyond `(n_steps - 1) * step` is
 /// truncated. Returns [`PricingError::OutOfBounds`] if the lost mass `1 - sum g_k` or the
-/// relative mean deficit versus `E[N] E[X]` exceeds [`AGGREGATE_GRID_TOLERANCE`] (this also
-/// fires when `g_0 = P_N(f_0)` underflows to zero for very large expected claim counts).
+/// relative mean deficit versus `E[N] E[X]` exceeds [`AGGREGATE_GRID_TOLERANCE`].
+/// Core can recover underflowing Poisson and negative binomial seeds by scaling
+/// and squaring. If the required self-convolutions exceed the work limit, use
+/// [`fft_aggregate_loss`] instead.
 pub fn panjer_recursion(
     freq: FrequencyDistribution,
     severity_pmf: &[f64],
@@ -586,32 +543,31 @@ pub fn panjer_recursion(
         ));
     }
 
-    let (a, b) = freq.panjer_ab();
-    let f0 = severity_pmf[0];
-    let denom = 1.0 - a * f0;
-    if !denom.is_finite() || denom <= 0.0 {
-        return Err(PricingError::InvalidParameter(
-            "Panjer recursion denominator 1 - a * f_0 must be positive",
-        ));
-    }
-
-    let mut g = vec![0.0; n_steps];
-    g[0] = freq.pgf_real(f0);
-    let m = severity_pmf.len() - 1;
-
-    for x in 1..n_steps {
-        let max_y = x.min(m);
-        let mut acc = 0.0;
-        let xf = x as f64;
-        for y in 1..=max_y {
-            let fy = severity_pmf[y];
-            if fy != 0.0 {
-                acc += (a + b * (y as f64) / xf) * fy * g[x - y];
-            }
-        }
-        g[x] = (acc / denom).max(0.0);
-    }
-
+    // A short severity support makes direct recursion linear in the grid size.
+    // Only split for subnormal seeds, and bound the extra quadratic work to
+    // the equivalent of one self-convolution on an 8192-bin grid.
+    let options = core_agg::PanjerOptions {
+        min_ln_g0: f64::MIN_POSITIVE.ln(),
+        max_clipped_negative_mass: AGGREGATE_GRID_TOLERANCE,
+        max_scaling_squaring_steps: (8192_usize.pow(2) / n_steps / n_steps)
+            .min(core_agg::PanjerOptions::default().max_scaling_squaring_steps as usize)
+            as u32,
+    };
+    // Pricing also accepts a single retained bin. Check that bin alone below.
+    let mut g = core_agg::panjer_recursion_with_options(
+        freq.to_core(),
+        severity_pmf,
+        step,
+        n_steps.max(2),
+        &options,
+    )
+    .map_err(|_| {
+        PricingError::OutOfBounds(
+            "Panjer numerical or scaling limit exceeded; use fft_aggregate_loss",
+        )
+    })?
+    .pmf;
+    g.truncate(n_steps);
     let dist = AggregateLossDistribution::from_pmf(step, g)?;
     check_grid_adequacy(
         &dist,
@@ -656,37 +612,38 @@ pub(crate) fn radix2_fft(
     while len <= n {
         let half = len >> 1;
         let angle = sign * TAU / (len as f64);
-        let wlen_re = angle.cos();
-        let wlen_im = angle.sin();
-        let mut start = 0usize;
-        while start < n {
-            let mut w_re = 1.0;
-            let mut w_im = 0.0;
-            for k in 0..half {
-                let u_re = re[start + k];
-                let u_im = im[start + k];
-                let v_re = re[start + k + half] * w_re - im[start + k + half] * w_im;
-                let v_im = re[start + k + half] * w_im + im[start + k + half] * w_re;
-                re[start + k] = u_re + v_re;
-                im[start + k] = u_im + v_im;
-                re[start + k + half] = u_re - v_re;
-                im[start + k + half] = u_im - v_im;
-
-                let next_re = w_re * wlen_re - w_im * wlen_im;
-                let next_im = w_re * wlen_im + w_im * wlen_re;
-                w_re = next_re;
-                w_im = next_im;
+        let (wlen_im, wlen_re) = angle.sin_cos();
+        for (real, imag) in re.chunks_exact_mut(len).zip(im.chunks_exact_mut(len)) {
+            let (lo_re, hi_re) = real.split_at_mut(half);
+            let (lo_im, hi_im) = imag.split_at_mut(half);
+            let lo = lo_re.iter_mut().zip(lo_im);
+            let hi = hi_re.iter_mut().zip(hi_im);
+            let (mut w_re, mut w_im) = (1.0, 0.0);
+            for (k, ((a, b), (c, d))) in lo.zip(hi).enumerate() {
+                // Reset accumulated phase error on long spans without a twiddle table.
+                if k > 0 && k.is_multiple_of(32) {
+                    (w_im, w_re) = (angle * k as f64).sin_cos();
+                }
+                let v_re = *c * w_re - *d * w_im;
+                let v_im = *c * w_im + *d * w_re;
+                *c = *a - v_re;
+                *d = *b - v_im;
+                *a += v_re;
+                *b += v_im;
+                (w_re, w_im) = (
+                    w_re * wlen_re - w_im * wlen_im,
+                    w_re * wlen_im + w_im * wlen_re,
+                );
             }
-            start += len;
         }
         len <<= 1;
     }
 
     if inverse {
         let inv_n = 1.0 / (n as f64);
-        for i in 0..n {
-            re[i] *= inv_n;
-            im[i] *= inv_n;
+        for (real, imag) in re.iter_mut().zip(im) {
+            *real *= inv_n;
+            *imag *= inv_n;
         }
     }
     Ok(())
@@ -751,44 +708,36 @@ pub fn fft_aggregate_loss(
         ));
     }
 
-    let mut re = vec![0.0; fft_size];
-    let mut im = vec![0.0; fft_size];
-    for (k, &p) in severity_pmf.iter().enumerate() {
-        re[k] = if theta == 0.0 {
-            p
-        } else {
-            p * (-theta * (k as f64)).exp()
-        };
-    }
-
-    radix2_fft(&mut re, &mut im, false)?;
-
-    for k in 0..fft_size {
-        let (pr, pi) = freq.pgf_complex(re[k], im[k]);
-        re[k] = pr;
-        im[k] = pi;
-    }
-
-    radix2_fft(&mut re, &mut im, true)?;
-
-    let max_abs = |v: &[f64]| v.iter().fold(0.0_f64, |m, &x| m.max(x.abs()));
+    // Core's None requests automatic tilting. Pricing's None means no tilt.
+    let mut pmf =
+        core_agg::fft_aggregate_loss(freq.to_core(), severity_pmf, step, fft_size, Some(theta))
+            .map_err(|err| match err {
+                // The untilted moments can overflow before pricing sees the PMF.
+                actuarial_core::CoreError::NotFinite => PricingError::OutOfBounds(
+                    "FFT moments overflowed; reduce tilt or check severity scale",
+                ),
+                _ => err.into(),
+            })?
+            .pmf;
+    let peak = pmf
+        .iter()
+        .enumerate()
+        .map(|(k, p)| p * (-theta * k as f64).exp())
+        .fold(0.0, f64::max);
     let log2_n = f64::from(fft_size.trailing_zeros());
-    let tilted_noise =
-        FFT_ROUNDOFF_SAFETY_FACTOR * max_abs(&im).max(log2_n * f64::EPSILON * max_abs(&re));
+    let tilted_noise = FFT_ROUNDOFF_SAFETY_FACTOR * log2_n * f64::EPSILON * peak;
     let mut round_off_mass_sq = 0.0;
     let mut round_off_mean_sq = 0.0;
-    for (k, val) in re.iter_mut().enumerate() {
+    for (k, val) in pmf.iter_mut().enumerate() {
         let amplification = if theta == 0.0 {
             1.0
         } else {
             (theta * (k as f64)).exp()
         };
         let floor = tilted_noise * amplification;
-        let untilted = *val * amplification;
-        if untilted <= floor {
+        if *val <= floor {
             *val = 0.0;
         } else {
-            *val = untilted;
             let x = (k as f64) * step;
             round_off_mass_sq += floor * floor;
             round_off_mean_sq += (floor * x) * (floor * x);
@@ -808,7 +757,7 @@ pub fn fft_aggregate_loss(
         ));
     }
 
-    let dist = AggregateLossDistribution::from_pmf(step, re)?;
+    let dist = AggregateLossDistribution::from_pmf(step, pmf)?;
     check_grid_adequacy(
         &dist,
         expected_mean,
@@ -839,17 +788,15 @@ pub fn convolve_independent_aggregates(
     components: &[&AggregateLossDistribution],
     fft_size: usize,
 ) -> Result<AggregateLossDistribution, PricingError> {
-    if components.is_empty() {
-        return Err(PricingError::EmptyInput(
-            "at least one aggregate component is required",
-        ));
-    }
+    let first = components.first().ok_or(PricingError::EmptyInput(
+        "at least one aggregate component is required",
+    ))?;
     if fft_size < 2 || !fft_size.is_power_of_two() || fft_size > MAX_AGGREGATE_GRID_SIZE {
         return Err(PricingError::InvalidParameter(
             "fft_size must be a power of two in 2..=4_194_304",
         ));
     }
-    let step = components[0].step;
+    let step = first.step;
     if !step.is_finite() || !(step > 0.0) {
         return Err(PricingError::NonPositiveValue(
             "aggregate component grid step must be finite and positive",
@@ -857,7 +804,7 @@ pub fn convolve_independent_aggregates(
     }
     let mut combined_support = 1usize;
     for comp in components {
-        if !comp.step.is_finite() || (comp.step - step).abs() > 1e-12 * step.max(1.0) {
+        if !comp.step.is_finite() || (comp.step - step).abs() > 1e-12 * step.max(comp.step) {
             return Err(PricingError::DimensionMismatch(
                 "all aggregate components must share the same grid step",
             ));
@@ -888,22 +835,64 @@ pub fn convolve_independent_aggregates(
     for comp in components {
         buf_re.fill(0.0);
         buf_im.fill(0.0);
-        let n = effective_support_len(&comp.pmf);
-        buf_re[..n].copy_from_slice(&comp.pmf[..n]);
+        // Components may have more trailing padding than the requested transform.
+        for (bin, &mass) in buf_re.iter_mut().zip(&comp.pmf) {
+            *bin = mass;
+        }
         radix2_fft(&mut buf_re, &mut buf_im, false)?;
 
-        for k in 0..fft_size {
-            let pr = prod_re[k] * buf_re[k] - prod_im[k] * buf_im[k];
-            let pi = prod_re[k] * buf_im[k] + prod_im[k] * buf_re[k];
-            prod_re[k] = pr;
-            prod_im[k] = pi;
+        let product = prod_re.iter_mut().zip(&mut prod_im);
+        for ((real, imag), (&a, &b)) in product.zip(buf_re.iter().zip(&buf_im)) {
+            (*real, *imag) = (*real * a - *imag * b, *real * b + *imag * a);
         }
     }
 
     radix2_fft(&mut prod_re, &mut prod_im, true)?;
-    for v in &mut prod_re {
+    // Roundoff in the zero padding would otherwise inflate the second moment
+    // quadratically with the grid size. Preserve even tiny masses inside support.
+    let (support, padding) = prod_re.split_at_mut(combined_support);
+    padding.fill(0.0);
+    for v in support {
         *v = v.max(0.0);
     }
 
     AggregateLossDistribution::from_pmf(step, prod_re)
+}
+
+#[cfg(test)]
+mod fft_tests {
+    use super::*;
+
+    #[test]
+    fn radix2_rejects_invalid_lengths_before_permutation() {
+        for (n, m) in [(0, 0), (3, 3), (4, 2), (2, 4)] {
+            let mut re = vec![1.; n];
+            let mut im = vec![2.; m];
+            assert!(radix2_fft(&mut re, &mut im, false).is_err());
+            assert_eq!(re, vec![1.; n]);
+            assert_eq!(im, vec![2.; m]);
+        }
+    }
+
+    #[test]
+    fn complex_impulse_has_the_expected_phase_and_round_trips() {
+        for n in [1, 2, 8, 256, 4096] {
+            let (mut re, mut im) = (vec![0.; n], vec![0.; n]);
+            let at = n / 3;
+            re[at] = 2.;
+            im[at] = -1.;
+            radix2_fft(&mut re, &mut im, false).unwrap();
+            for (k, (&a, &b)) in re.iter().zip(&im).enumerate() {
+                let phase = -TAU * ((at * k) % n) as f64 / n as f64;
+                let (s, c) = phase.sin_cos();
+                assert!((a - (2. * c + s)).abs() < 3e-14);
+                assert!((b - (2. * s - c)).abs() < 3e-14);
+            }
+            radix2_fft(&mut re, &mut im, true).unwrap();
+            for (k, (&a, &b)) in re.iter().zip(&im).enumerate() {
+                let expected = if k == at { (2., -1.) } else { (0., 0.) };
+                assert!((a - expected.0).abs() < 3e-14 && (b - expected.1).abs() < 3e-14);
+            }
+        }
+    }
 }

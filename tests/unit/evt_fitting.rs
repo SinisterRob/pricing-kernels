@@ -4,6 +4,21 @@ use pricing_kernels::layers::{
     SpliceBodyFamily, SpliceContinuity, empirical_mean_excess, fit_evt_mle, fit_severity_mle,
 };
 
+#[test]
+fn lognormal_information_matches_exact_frequency_weighted_fit() {
+    // Log losses 1 and 3 have mean 2 and population standard deviation 1.
+    for weight in [1., 4., 25.] {
+        let observations = [1_f64, 3., 1., 3., 1., 3., 1., 3.]
+            .map(|log_x| SeverityObservation::exact(log_x.exp()).with_weight(weight));
+        let fit = fit_evt_mle(EvtFamily::Lognormal, &observations).unwrap();
+        assert!(fit.converged);
+        let n = observations.len() as f64 * weight;
+        assert_eq!(fit.standard_errors.len(), 2);
+        assert!((fit.standard_errors[0] * n.sqrt() - 1.).abs() < 1e-5);
+        assert!((fit.standard_errors[1] * (2. * n).sqrt() - 1.).abs() < 1e-5);
+    }
+}
+
 const KPW_DATA_B: [f64; 20] = [
     27.0, 82.0, 115.0, 126.0, 155.0, 161.0, 243.0, 294.0, 340.0, 384.0, 457.0, 680.0, 855.0, 877.0,
     974.0, 1193.0, 1340.0, 1884.0, 2558.0, 15743.0,

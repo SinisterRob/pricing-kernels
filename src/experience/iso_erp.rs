@@ -77,10 +77,14 @@ pub fn calculate_iso_experience_mod(
         actual_ratable_loss += loss.min(spec.max_single_limit);
     }
 
-    let z =
-        spec.expected_basic_limits_loss / (spec.expected_basic_limits_loss + spec.credibility_k);
+    let expected = spec.expected_basic_limits_loss;
+    let scale = expected.max(spec.credibility_k);
+    let denominator = expected / scale + spec.credibility_k / scale;
+    let z = (expected / scale) / denominator;
     let aer = actual_ratable_loss / spec.expected_basic_limits_loss;
-    let mod_unrounded = (1.0 + z * (aer - 1.0)) * spec.balance_factor;
+    // (A + K) / (E + K) also retains a small credibility complement when Z rounds to one.
+    let mod_unrounded = ((actual_ratable_loss / scale + spec.credibility_k / scale) / denominator)
+        * spec.balance_factor;
     let mod_rounded = (mod_unrounded * 1000.0).round() / 1000.0;
     if !z.is_finite()
         || !actual_ratable_loss.is_finite()
@@ -161,6 +165,11 @@ pub fn calculate_schedule_mod(
         raw_total += item.adjustment;
     }
 
+    if !raw_total.is_finite() {
+        return Err(PricingError::OutOfBounds(
+            "schedule adjustment total overflowed",
+        ));
+    }
     let applied = raw_total.clamp(overall_min, overall_max);
     Ok(ScheduleRatingResult {
         raw_total_adjustment: raw_total,

@@ -161,6 +161,28 @@ pub struct BuhlmannStraubResult {
     pub blended_estimates: Vec<f64>,
 }
 
+// Each contribution to the between-group normalizer is w_i (1 - w_i/W).
+// When one group dominates, compute its complement directly. There can
+// be at most one such group, so the extra scan keeps the work linear.
+pub(super) fn exposure_contrasts(
+    weights: impl Iterator<Item = f64> + Clone,
+    total: f64,
+) -> impl Iterator<Item = f64> {
+    weights.clone().enumerate().map(move |(i, w)| {
+        let share = w / total;
+        if share > 0.5 {
+            let others: f64 = weights
+                .clone()
+                .enumerate()
+                .filter_map(|(j, v)| (i != j).then_some(v))
+                .sum();
+            share * others
+        } else {
+            w * (1.0 - share)
+        }
+    })
+}
+
 /// Computes Bühlmann-Straub credibility for heterogeneous risk groups with non-uniform exposures.
 ///
 /// Ref: Bühlmann & Straub (1970) / Klugman, Panjer & Willmot / CAS Exam 8 syllabus.
@@ -246,15 +268,12 @@ pub fn buhlmann_straub(
         .sum::<f64>()
         / total_weight;
 
-    // c = P * (1 - sum_i (P_i / P)^2) avoids intermediate w^2 overflow for large exposures.
-    let sum_rel_sq: f64 = group_total_weights
-        .iter()
-        .map(|&w| {
-            let r = w / total_weight;
-            r * r
-        })
-        .sum();
-    let c = total_weight * (1.0 - sum_rel_sq);
+    let c: f64 = exposure_contrasts(group_total_weights.iter().copied(), total_weight).sum();
+    if !c.is_finite() || c <= 0.0 {
+        return Err(PricingError::OutOfBounds(
+            "Bühlmann-Straub exposure normalizer is out of range",
+        ));
+    }
 
     // Unbiased estimator of VHM:
     // a = (1 / c) * [ sum_i P_i * (X_bar_i - mu)^2 - (n_groups - 1) * s^2 ]
@@ -264,11 +283,7 @@ pub fn buhlmann_straub(
         let diff = group_weighted_means[i] - mu_exposure_weighted;
         vhm_num += p_i * diff * diff;
     }
-    let vhm = if c > 0.0 {
-        ((vhm_num - ((n_groups - 1) as f64) * epv) / c).max(0.0)
-    } else {
-        0.0
-    };
+    let vhm = ((vhm_num - ((n_groups - 1) as f64) * epv) / c).max(0.0);
 
     // 3. Credibility K and Z_i
     let k = if vhm > 0.0 { epv / vhm } else { f64::INFINITY };

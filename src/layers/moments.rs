@@ -5,7 +5,7 @@
 //! to quadrature); none of them is called for a moment that is infinite — use
 //! [`power_moment_is_finite`] first.
 
-use crate::layers::ilf::{SeverityDistribution, spliced_body_weight};
+use crate::layers::ilf::{SeverityDistribution, splice_weights};
 use crate::special::{
     gamma_p, gamma_q, ln_gamma, log_normal_survival, normal_cdf_exact, regularized_incomplete_beta,
 };
@@ -159,7 +159,7 @@ pub(crate) fn truncated_power_moment(
             splice,
             tail_alpha,
         } => {
-            let (w, f_u) = spliced_body_weight(*shape, *scale, *splice, *tail_alpha);
+            let (w, tail_weight, f_u) = splice_weights(*shape, *scale, *splice, *tail_alpha);
             if !(f_u > 0.0) {
                 return None;
             }
@@ -171,7 +171,7 @@ pub(crate) fn truncated_power_moment(
             let p_u = gamma_p(ap, splice / scale);
             let p_y = gamma_p(ap, y.min(*splice) / scale);
             let body = (w / f_u) * g * if upper { p_u - p_y } else { p_y };
-            let tail = (1.0 - w) * spp_part(*tail_alpha, *splice, p, y, upper)?;
+            let tail = tail_weight * spp_part(*tail_alpha, *splice, p, y, upper)?;
             Some(body + tail)
         }
     }?;

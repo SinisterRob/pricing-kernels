@@ -32,8 +32,8 @@ use crate::layers::fitting::SeverityObservation;
 use crate::layers::ilf::{SeverityDistribution, ilf_from_lev};
 use crate::layers::moments::lomax_unit_part;
 use crate::layers::quadrature::integrate_finite;
-use crate::linalg::cholesky_invert;
 use crate::special::{gamma_p, ln_gamma, log_gamma_q, log_normal_survival, normal_cdf_exact};
+use actuarial_core::linalg::{cholesky_lower, solve_lower_into};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::TAU;
 
@@ -194,6 +194,8 @@ pub struct EvtFitResult {
     /// [`FittedEvtDistribution`] variant, in declaration order, excluding fixed inputs
     /// (`threshold`, `body`, `continuity`). Derived fields (`body_weight`, and `beta` under
     /// $C^1$) are included via the full Jacobian. Names: [`FittedEvtDistribution::parameter_names`].
+    /// These are NaN if a centered information probe leaves the distribution's support
+    /// or the observed information is not positive definite.
     pub standard_errors: Vec<f64>,
     /// Goodness-of-fit statistics (`AIC`, `BIC`, `KS`, `AD`).
     pub diagnostics: GoodnessOfFitDiagnostics,
@@ -233,14 +235,12 @@ fn softplus(t: f64) -> f64 {
 
 #[inline]
 fn gpd_log_one_plus_xi_t_over_xi(xi: f64, t: f64) -> f64 {
-    if xi.abs() < 1e-7 {
-        t - 0.5 * xi * t * t + (xi * xi * t * t * t) / 3.0
+    if xi == 0.0 || xi * t == 0.0 {
+        t
+    } else if xi * t <= -1.0 {
+        f64::INFINITY
     } else {
-        let arg = 1.0 + xi * t;
-        if !(arg > 0.0) {
-            return f64::INFINITY;
-        }
-        arg.ln() / xi
+        (xi * t).ln_1p() / xi
     }
 }
 
@@ -695,9 +695,67 @@ impl FittedEvtDistribution {
                 "attachment must be >= 0 and limit must be > 0",
             ));
         }
-        let top = self.limited_expected_value(attachment + limit)?;
-        let bot = self.limited_expected_value(attachment)?;
-        Ok((top - bot).max(0.0))
+        self.validate()?;
+        if attachment == 0.0 {
+            return self.limited_expected_value(limit);
+        }
+        if let Ok(dist) = SeverityDistribution::try_from(*self) {
+            return dist.layer_expected_loss(attachment, limit);
+        }
+        // GPD excesses are threshold-stable. Rebase on the attachment so
+        // even a limit smaller than an ulp of the attachment is retained.
+        let (threshold, xi, beta, tail_mass) = match *self {
+            Self::Gpd {
+                threshold,
+                xi,
+                beta,
+            } => (threshold, xi, beta, 1.0),
+            Self::SplicedBodyGpd {
+                threshold,
+                xi,
+                beta,
+                body_weight,
+                ..
+            } => (threshold, xi, beta, 1.0 - body_weight),
+            _ => {
+                let scale = match *self {
+                    Self::Weibull { lambda, .. } => lambda,
+                    Self::BurrXii { gamma, lambda, .. } => (lambda.ln() / gamma).exp(),
+                    Self::InverseGaussian { mu, .. } => mu,
+                    _ => attachment,
+                };
+                return integrate_finite(
+                    |t| self.log_survival(attachment + t).exp(),
+                    0.0,
+                    limit,
+                    &[scale - attachment, attachment],
+                    0.0,
+                );
+            }
+        };
+        let body_width = (threshold - attachment).clamp(0.0, limit);
+        let body = if body_width > 0.0 && matches!(self, Self::SplicedBodyGpd { .. }) {
+            integrate_finite(
+                |t| self.log_survival(attachment + t).exp(),
+                0.0,
+                body_width,
+                &[attachment],
+                0.0,
+            )?
+        } else {
+            body_width
+        };
+        let distance = (attachment - threshold).max(0.0);
+        let scale = xi.mul_add(distance, beta);
+        if limit <= body_width || scale <= 0.0 || tail_mass == 0.0 {
+            return Ok(body);
+        }
+        let survival = (-gpd_log_one_plus_xi_t_over_xi(xi, distance / beta)).exp();
+        let loss = body + tail_mass * survival * gpd_excess_lev(xi, scale, limit - body_width);
+        if !loss.is_finite() {
+            return Err(PricingError::OutOfBounds("non-finite EVT layer loss"));
+        }
+        Ok(loss.clamp(0.0, limit))
     }
 }
 
@@ -797,60 +855,60 @@ fn unpack_params(family: EvtFamily, phi: &[f64]) -> Option<FittedEvtDistribution
     if phi.iter().any(|v| !v.is_finite() || v.abs() > PHI_BOUND) {
         return None;
     }
-    match family {
-        EvtFamily::Lognormal => Some(FittedEvtDistribution::Lognormal {
-            mu: phi[0],
-            sigma: phi[1].exp(),
+    match (family, phi) {
+        (EvtFamily::Lognormal, &[mu, log_sigma]) => Some(FittedEvtDistribution::Lognormal {
+            mu,
+            sigma: log_sigma.exp(),
         }),
-        EvtFamily::ParetoII => Some(FittedEvtDistribution::ParetoII {
-            alpha: phi[0].exp(),
-            lambda: phi[1].exp(),
+        (EvtFamily::ParetoII, &[log_alpha, log_lambda]) => Some(FittedEvtDistribution::ParetoII {
+            alpha: log_alpha.exp(),
+            lambda: log_lambda.exp(),
         }),
-        EvtFamily::Gpd { threshold } => {
-            let xi = phi[0];
-            if !(xi > GPD_XI_MIN) {
-                return None;
-            }
+        (EvtFamily::Gpd { threshold }, &[xi, log_beta]) if xi > GPD_XI_MIN => {
             Some(FittedEvtDistribution::Gpd {
                 threshold,
                 xi,
-                beta: phi[1].exp(),
+                beta: log_beta.exp(),
             })
         }
-        EvtFamily::BurrXii => {
-            // phi = (ln alpha, ln gamma, ln theta), lambda = theta^gamma.
-            let gamma = phi[1].exp();
-            let lambda = (gamma * phi[2]).exp();
+        (EvtFamily::BurrXii, &[log_alpha, log_gamma, log_theta]) => {
+            let gamma = log_gamma.exp();
+            let lambda = (gamma * log_theta).exp();
             if !(lambda > 0.0) || !lambda.is_finite() {
                 return None;
             }
             Some(FittedEvtDistribution::BurrXii {
-                alpha: phi[0].exp(),
+                alpha: log_alpha.exp(),
                 gamma,
                 lambda,
             })
         }
-        EvtFamily::Weibull => Some(FittedEvtDistribution::Weibull {
-            k: phi[0].exp(),
-            lambda: phi[1].exp(),
+        (EvtFamily::Weibull, &[log_k, log_lambda]) => Some(FittedEvtDistribution::Weibull {
+            k: log_k.exp(),
+            lambda: log_lambda.exp(),
         }),
-        EvtFamily::Gamma => Some(FittedEvtDistribution::Gamma {
-            alpha: phi[0].exp(),
-            beta: phi[1].exp(),
+        (EvtFamily::Gamma, &[log_alpha, log_beta]) => Some(FittedEvtDistribution::Gamma {
+            alpha: log_alpha.exp(),
+            beta: log_beta.exp(),
         }),
-        EvtFamily::InverseGaussian => Some(FittedEvtDistribution::InverseGaussian {
-            mu: phi[0].exp(),
-            lambda: phi[1].exp(),
-        }),
-        EvtFamily::SplicedBodyGpd {
-            body,
-            threshold,
-            continuity,
-        } => {
+        (EvtFamily::InverseGaussian, &[log_mu, log_lambda]) => {
+            Some(FittedEvtDistribution::InverseGaussian {
+                mu: log_mu.exp(),
+                lambda: log_lambda.exp(),
+            })
+        }
+        (
+            EvtFamily::SplicedBodyGpd {
+                body,
+                threshold,
+                continuity,
+            },
+            &[first, second, xi, ref tail @ ..],
+        ) if xi > GPD_XI_MIN => {
             let (p1, p2, d_log_f1, f1_u, pdf1_u) = match body {
                 SpliceBodyFamily::Lognormal => {
-                    let mu = phi[0];
-                    let sigma = phi[1].exp();
+                    let mu = first;
+                    let sigma = second.exp();
                     let d = FittedEvtDistribution::Lognormal { mu, sigma };
                     let f1 = d.cdf(threshold);
                     let pdf1 = d.log_pdf(threshold).exp();
@@ -858,8 +916,8 @@ fn unpack_params(family: EvtFamily, phi: &[f64]) -> Option<FittedEvtDistribution
                     (mu, sigma, d_lf, f1, pdf1)
                 }
                 SpliceBodyFamily::Weibull => {
-                    let k = phi[0].exp();
-                    let lambda = phi[1].exp();
+                    let k = first.exp();
+                    let lambda = second.exp();
                     let d = FittedEvtDistribution::Weibull { k, lambda };
                     let f1 = d.cdf(threshold);
                     let pdf1 = d.log_pdf(threshold).exp();
@@ -871,13 +929,10 @@ fn unpack_params(family: EvtFamily, phi: &[f64]) -> Option<FittedEvtDistribution
             if !(f1_u > 1e-12) || !(pdf1_u > 0.0) || !f1_u.is_finite() || !pdf1_u.is_finite() {
                 return None;
             }
-            let xi = phi[2];
-            if !(xi > GPD_XI_MIN) {
-                return None;
-            }
-            let beta = match continuity {
-                SpliceContinuity::C0Continuous => phi[3].exp(),
-                SpliceContinuity::C1Differentiable => {
+            // C0 fits the tail scale. C1 derives it from the slope at the splice.
+            let beta = match (continuity, tail) {
+                (SpliceContinuity::C0Continuous, &[log_beta]) => log_beta.exp(),
+                (SpliceContinuity::C1Differentiable, &[]) => {
                     if !(d_log_f1 < -1e-12) || !(xi > GPD_XI_MIN + 1e-6) {
                         return None;
                     }
@@ -887,6 +942,7 @@ fn unpack_params(family: EvtFamily, phi: &[f64]) -> Option<FittedEvtDistribution
                     }
                     beta
                 }
+                _ => return None,
             };
             let w = f1_u / (f1_u + beta * pdf1_u);
             if !(w > 1e-12 && w < 1.0 - 1e-12) {
@@ -903,6 +959,7 @@ fn unpack_params(family: EvtFamily, phi: &[f64]) -> Option<FittedEvtDistribution
                 beta,
             })
         }
+        _ => None,
     }
 }
 
@@ -912,15 +969,19 @@ fn parameter_jacobian(family: EvtFamily, phi: &[f64]) -> Option<(Vec<f64>, usize
     let q = unpack_params(family, phi)?.estimated_values().len();
     let mut jac = vec![0.0; q * p];
     let mut work = phi.to_vec();
-    for j in 0..p {
-        let h = JACOBIAN_REL_STEP * (1.0 + phi[j].abs());
-        work[j] = phi[j] + h;
+    for (j, &value) in phi.iter().enumerate() {
+        let h = JACOBIAN_REL_STEP * (1.0 + value.abs());
+        *work.get_mut(j)? = value + h;
         let up = unpack_params(family, &work)?.estimated_values();
-        work[j] = phi[j] - h;
+        *work.get_mut(j)? = value - h;
         let dn = unpack_params(family, &work)?.estimated_values();
-        work[j] = phi[j];
-        for i in 0..q {
-            jac[i * p + j] = (up[i] - dn[i]) / (2.0 * h);
+        *work.get_mut(j)? = value;
+        if up.len() != q || dn.len() != q {
+            return None;
+        }
+        let column = jac.iter_mut().skip(j).step_by(p);
+        for ((entry, upper), lower) in column.zip(up).zip(dn) {
+            *entry = (upper - lower) / (2.0 * h);
         }
     }
     Some((jac, q))
@@ -1083,27 +1144,37 @@ fn mom_initial_phi(family: EvtFamily, obs: &[SeverityObservation]) -> Vec<f64> {
 // 1.5 Deterministic L-BFGS (m = 7) + Nelder–Mead Fallback & Fisher Info
 // ===========================================================================
 
-fn central_gradient<F: Fn(&[f64]) -> f64>(f: &F, x: &[f64]) -> Vec<f64> {
-    let p = x.len();
-    let eps_cbrt = f64::EPSILON.cbrt();
-    let mut g = vec![0.0; p];
+/// Evaluate a centered pair and restore the scratch point for the next coordinate.
+fn probe_pair<T>(
+    work: &mut [f64],
+    j: usize,
+    h: f64,
+    evaluate: impl Fn(&[f64]) -> T,
+) -> Option<(T, T)> {
+    let value = *work.get(j)?;
+    *work.get_mut(j)? = value + h;
+    let up = evaluate(work);
+    *work.get_mut(j)? = value - h;
+    let down = evaluate(work);
+    *work.get_mut(j)? = value;
+    Some((up, down))
+}
+
+fn central_gradient<F: Fn(&[f64]) -> f64>(f: &F, x: &[f64]) -> Option<Vec<f64>> {
+    // Absolute step avoids inflating truncation error on log coordinates.
+    let h = f64::EPSILON.cbrt();
     let mut work = x.to_vec();
-    for j in 0..p {
-        // Absolute step: every coordinate of phi is O(1)-scaled (logs, xi, mu), and a
-        // |phi|-proportional step inflates truncation error on log-scale coordinates.
-        let h = eps_cbrt;
-        work[j] = x[j] + h;
-        let fp = f(&work);
-        work[j] = x[j] - h;
-        let fm = f(&work);
-        work[j] = x[j];
-        g[j] = if fp.is_finite() && fm.is_finite() {
-            (fp - fm) / (2.0 * h)
-        } else {
-            0.0
-        };
+    let mut gradient = Vec::with_capacity(x.len());
+    for j in 0..x.len() {
+        let (up, down) = probe_pair(&mut work, j, h, f)?;
+        let derivative = (up - down) / (2.0 * h);
+        // Crossing the support boundary gives no evidence of stationarity.
+        if !derivative.is_finite() {
+            return None;
+        }
+        gradient.push(derivative);
     }
-    g
+    Some(gradient)
 }
 
 /// L-BFGS gradient tolerance: `||g||_inf < tol * LBFGS_GRAD_FACTOR` (floored at the
@@ -1145,16 +1216,15 @@ fn lbfgs_minimize<F: Fn(&[f64]) -> f64>(
     let p = x.len();
     let m = 7usize;
     let mut fx = f(&x);
-    if !fx.is_finite() {
+    let Some(mut gx) = fx.is_finite().then(|| central_gradient(f, &x)).flatten() else {
         return OptimOutcome {
             x,
             fx,
             converged: false,
             iterations: 0,
         };
-    }
+    };
     let mut iterations = 0usize;
-    let mut gx = central_gradient(f, &x);
     let mut s_hist: Vec<Vec<f64>> = Vec::with_capacity(m);
     let mut y_hist: Vec<Vec<f64>> = Vec::with_capacity(m);
     let mut rho_hist: Vec<f64> = Vec::with_capacity(m);
@@ -1225,7 +1295,12 @@ fn lbfgs_minimize<F: Fn(&[f64]) -> f64>(
             break;
         }
 
-        let g_next = central_gradient(f, &x_next);
+        let Some(g_next) = central_gradient(f, &x_next) else {
+            // Hand the improved feasible point to the derivative-free fallback.
+            x = x_next;
+            fx = f_next;
+            break;
+        };
         let s_vec: Vec<f64> = x_next.iter().zip(x.iter()).map(|(a, b)| a - b).collect();
         let y_vec: Vec<f64> = g_next.iter().zip(gx.iter()).map(|(a, b)| a - b).collect();
         let sy: f64 = s_vec.iter().zip(y_vec.iter()).map(|(a, b)| a * b).sum();
@@ -1357,49 +1432,51 @@ fn delta_method_standard_errors<F: Fn(&[f64]) -> f64>(
     phi_hat: &[f64],
     n_out: usize,
 ) -> Vec<f64> {
-    let p = phi_hat.len();
-    let mut hess = vec![0.0; p * p];
-    let mut work = phi_hat.to_vec();
-    for j in 0..p {
-        let h = 1e-4 * (1.0 + phi_hat[j].abs());
-        work[j] = phi_hat[j] + h;
-        let gp = central_gradient(neg_ll, &work);
-        work[j] = phi_hat[j] - h;
-        let gm = central_gradient(neg_ll, &work);
-        work[j] = phi_hat[j];
-        for i in 0..p {
-            hess[i * p + j] = (gp[i] - gm[i]) / (2.0 * h);
-        }
-    }
-    for i in 0..p {
-        for j in (i + 1)..p {
-            let sym = f64::midpoint(hess[i * p + j], hess[j * p + i]);
-            hess[i * p + j] = sym;
-            hess[j * p + i] = sym;
-        }
-    }
-
-    let (Ok(cov_phi), Some((jac, q))) = (
-        cholesky_invert(&hess, p),
-        parameter_jacobian(family, phi_hat),
-    ) else {
+    let Some((jac, q)) = parameter_jacobian(family, phi_hat) else {
         return vec![f64::NAN; n_out];
     };
-    (0..q)
-        .map(|r| {
-            let mut v = 0.0;
-            for a in 0..p {
-                for b in 0..p {
-                    v += jac[r * p + a] * cov_phi[a * p + b] * jac[r * p + b];
-                }
-            }
-            if v.is_finite() && v >= 0.0 {
-                v.sqrt()
-            } else {
-                f64::NAN
-            }
+    if q != n_out {
+        return vec![f64::NAN; n_out];
+    }
+    let p = phi_hat.len();
+    let Some(lower) = information_factor(neg_ll, phi_hat) else {
+        return vec![f64::NAN; n_out];
+    };
+
+    // H = L Lᵀ, so SE for a Jacobian row j is ||L⁻¹ jᵀ||₂. Avoid forming H⁻¹
+    // and squaring a potentially large or tiny standard error.
+    let mut solved = vec![0.0; p];
+    jac.chunks_exact(p)
+        .map(|row| {
+            solve_lower_into(&lower, p, row, &mut solved);
+            let se = solved.iter().copied().fold(0.0_f64, f64::hypot);
+            if se.is_finite() { se } else { f64::NAN }
         })
         .collect()
+}
+
+/// Factor the observed information only when every centered probe is available.
+fn information_factor<F: Fn(&[f64]) -> f64>(neg_ll: &F, phi: &[f64]) -> Option<Vec<f64>> {
+    let p = phi.len();
+    let mut hess = vec![0.0; p.checked_mul(p)?];
+    let mut work = phi.to_vec();
+    for (j, &value) in phi.iter().enumerate() {
+        let h = 1e-4 * (1.0 + value.abs());
+        let (up, down) = probe_pair(&mut work, j, h, |point| central_gradient(neg_ll, point))?;
+        let column = hess.iter_mut().skip(j).step_by(p);
+        for ((entry, gp), gm) in column.zip(up?).zip(down?) {
+            *entry = (gp - gm) / (2.0 * h);
+        }
+    }
+    // The core factorization reads only the lower triangle.
+    for i in 0..p {
+        for j in 0..i {
+            let upper = *hess.get(j * p + i)?;
+            let lower = hess.get_mut(i * p + j)?;
+            *lower = lower.midpoint(upper);
+        }
+    }
+    cholesky_lower(&hess, p).ok()
 }
 
 // ===========================================================================
@@ -1575,37 +1652,40 @@ pub fn goodness_of_fit(
 /// Pareto-tailed left-truncated data) and the optimizer merely stopped on a flat region.
 fn supremum_on_box_face<F: Fn(&[f64]) -> f64>(f: &F, phi: &[f64], f_best: f64, tol: f64) -> bool {
     let accept = f_best + tol * (1.0 + f_best.abs());
-    let p = phi.len();
-    let mut dirs: Vec<Vec<f64>> = Vec::with_capacity(2 * p * p);
-    for i in 0..p {
-        for sign in [1.0, -1.0] {
-            let mut d = vec![0.0; p];
-            d[i] = sign;
-            dirs.push(d);
-        }
-        for j in (i + 1)..p {
-            for (si, sj) in [(1.0, 1.0), (-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0)] {
-                let mut d = vec![0.0; p];
-                d[i] = si;
-                d[j] = sj;
-                dirs.push(d);
+    let mut face = phi.to_vec();
+    // Each active component moves at unit speed. A diagonal stops at the
+    // first face it reaches. Reuse one scratch point for all directions.
+    for (i, &x) in phi.iter().enumerate() {
+        for sx in [1.0, -1.0] {
+            let tx = PHI_BOUND - sx * x;
+            if tx <= 0.0 {
+                continue;
             }
-        }
-    }
-    let mut face = vec![0.0; p];
-    for d in &dirs {
-        let t = (0..p)
-            .filter(|&j| d[j] != 0.0)
-            .map(|j| (PHI_BOUND * d[j].signum() - phi[j]) / d[j])
-            .fold(f64::INFINITY, f64::min);
-        if !(t > 0.0) || !t.is_finite() {
-            continue;
-        }
-        for j in 0..p {
-            face[j] = (phi[j] + t * d[j]).clamp(-PHI_BOUND, PHI_BOUND);
-        }
-        if f(&face) <= accept {
-            return true;
+            let Some(slot) = face.get_mut(i) else {
+                continue;
+            };
+            *slot = sx * PHI_BOUND;
+            if f(&face) <= accept {
+                return true;
+            }
+            face.copy_from_slice(phi);
+            for (j, &y) in phi.iter().enumerate().skip(i + 1) {
+                for sy in [1.0, -1.0] {
+                    let t = tx.min(PHI_BOUND - sy * y);
+                    if t <= 0.0 {
+                        continue;
+                    }
+                    let Ok([first, second]) = face.get_disjoint_mut([i, j]) else {
+                        continue;
+                    };
+                    *first = (x + t * sx).clamp(-PHI_BOUND, PHI_BOUND);
+                    *second = (y + t * sy).clamp(-PHI_BOUND, PHI_BOUND);
+                    if f(&face) <= accept {
+                        return true;
+                    }
+                    face.copy_from_slice(phi);
+                }
+            }
         }
     }
     false
@@ -1807,4 +1887,140 @@ pub fn fit_evt_mle_with_options(
         converged,
         iterations,
     })
+}
+
+#[cfg(test)]
+mod parameter_tests {
+    use super::*;
+
+    #[test]
+    fn face_probes_cover_axes_and_diagonals_without_carrying_over_coordinates() {
+        let start = [1., -2., 3.];
+        let points = std::cell::RefCell::new(Vec::new());
+        let objective = |p: &[f64]| {
+            points.borrow_mut().push(p.to_vec());
+            1.0
+        };
+        assert!(!supremum_on_box_face(&objective, &start, 0., 1e-8));
+        let points = points.into_inner();
+        assert_eq!(points.len(), 18);
+        for (i, point) in points.iter().enumerate() {
+            assert!(!points[..i].contains(point));
+            assert!(point.iter().any(|v| v.abs() == PHI_BOUND));
+            assert!(point.iter().all(|v| v.abs() <= PHI_BOUND));
+            let mut changes = point
+                .iter()
+                .zip(start)
+                .map(|(v, x)| (v - x).abs())
+                .filter(|d| *d > 0.);
+            let step = changes.next().unwrap();
+            assert!(changes.all(|other| other == step));
+        }
+        let diagonal = |p: &[f64]| if p == [-26., -2., PHI_BOUND] { 0. } else { 1. };
+        assert!(supremum_on_box_face(&diagonal, &start, 0., 1e-8));
+    }
+
+    #[test]
+    fn invalid_probe_cannot_establish_stationarity() {
+        let objective = |x: &[f64]| {
+            if x[0] < 0.0 {
+                f64::INFINITY
+            } else {
+                (x[0] - 1.0).powi(2)
+            }
+        };
+        let initial = lbfgs_minimize(&objective, vec![0.0], 50, 1e-8);
+        assert!(!initial.converged);
+        let fallback = nelder_mead_minimize(&objective, &initial.x, 100, 1e-8);
+        assert!(fallback.converged && fallback.fx < 1e-15);
+    }
+
+    #[test]
+    fn incomplete_information_does_not_yield_finite_errors() {
+        // Only the outer negative probe of the first coordinate is out of support.
+        let objective = |x: &[f64]| {
+            if x[0] < -0.00009 {
+                f64::INFINITY
+            } else {
+                x[0].powi(2) + x[1].powi(2)
+            }
+        };
+        let se = delta_method_standard_errors(&objective, EvtFamily::Lognormal, &[0., 0.], 2);
+        assert_eq!(se.len(), 2);
+        assert!(se.iter().all(|v| v.is_nan()));
+    }
+
+    #[test]
+    fn correlated_information_propagates_through_log_scale() {
+        let log_sigma = 2_f64.ln();
+        let objective = |x: &[f64]| {
+            let y = x[1] - log_sigma;
+            2.0 * x[0].powi(2) + x[0] * y + 1.5 * y.powi(2)
+        };
+        // H = [[4, 1], [1, 3]], J = diag(1, 2).
+        let se =
+            delta_method_standard_errors(&objective, EvtFamily::Lognormal, &[0., log_sigma], 2);
+        assert_eq!(se.len(), 2);
+        assert!((se[0] - (3_f64 / 11.).sqrt()).abs() < 1e-8);
+        assert!((se[1] - (16_f64 / 11.).sqrt()).abs() < 1e-8);
+    }
+
+    fn check_shape(family: EvtFamily, width: usize) {
+        for len in 0..=5 {
+            let phi = vec![0.0; len];
+            assert_eq!(
+                unpack_params(family, &phi).is_some(),
+                len == width,
+                "{family:?} width {len}"
+            );
+            assert_eq!(parameter_jacobian(family, &phi).is_some(), len == width);
+        }
+        for slot in 0..width {
+            let mut phi = vec![0.0; width];
+            phi[slot] = f64::NAN;
+            assert!(unpack_params(family, &phi).is_none());
+        }
+    }
+
+    #[test]
+    fn burr_jacobian_includes_the_scale_shape_cross_derivative() {
+        // lambda = theta^gamma with theta = 3 and gamma = 2.
+        let (jac, rows) =
+            parameter_jacobian(EvtFamily::BurrXii, &[0., 2_f64.ln(), 3_f64.ln()]).unwrap();
+        assert_eq!((rows, jac.len()), (3, 9));
+        let expected = [1., 0., 0., 0., 2., 0., 0., 18. * 3_f64.ln(), 18.];
+        for (actual, reference) in jac.iter().zip(expected) {
+            assert!((actual - reference).abs() < 1e-8);
+        }
+    }
+
+    #[test]
+    fn optimizer_vectors_match_family_and_splice_continuity() {
+        for family in [
+            EvtFamily::Lognormal,
+            EvtFamily::ParetoII,
+            EvtFamily::Gpd { threshold: 1.0 },
+            EvtFamily::Weibull,
+            EvtFamily::Gamma,
+            EvtFamily::InverseGaussian,
+        ] {
+            check_shape(family, 2);
+        }
+        check_shape(EvtFamily::BurrXii, 3);
+        for body in [SpliceBodyFamily::Lognormal, SpliceBodyFamily::Weibull] {
+            for (continuity, width) in [
+                (SpliceContinuity::C0Continuous, 4),
+                (SpliceContinuity::C1Differentiable, 3),
+            ] {
+                check_shape(
+                    EvtFamily::SplicedBodyGpd {
+                        body,
+                        threshold: 1.0,
+                        continuity,
+                    },
+                    width,
+                );
+            }
+        }
+    }
 }

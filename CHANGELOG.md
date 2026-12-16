@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Use published `actuarial-core` 0.2.3 for compound Panjer and FFT, empirical RVaR, Euler and Myers–Read allocation, and shared severity integrals. Pricing retains its population SD convention and re-exports the core result types at their existing paths.
+- Expose common workflow types at the crate root and move the existing prelude to its own module. Pin the development toolchain and track the dependency lockfile for repeatable checks and WASM builds.
+
+### Fixed
+- Hand invalid finite-difference probes to the derivative-free EVT optimizer and withhold standard errors when observed information is incomplete. Use actuarial-core triangular solves for delta-method errors.
+- Reduce repeated work and temporary storage in Bailey balance fits while retaining the checks for extreme loss scales.
+- Standardize random-intercept GLMM predictors during Newton solves and skip zero-weight factorial contributions. Keep intercept-only fits and unobserved group slots intact.
+- Scale predictors before VIF centering. Share minimum-bias iteration across both criteria, protect small positive loss costs and reject non-finite chi-squared diagnostics.
+- Check predictor changes before accepting small IRLS coefficients. Keep Gamma and inverse Gaussian diagnostics finite when severity units are large.
+- Account for logit offsets at initialization, scale columns before computing their variance and preserve zero-truncated Poisson information at large rates.
+- Keep padded portfolio FFT bins beyond the combined loss support at zero and limit accumulated phase error in long transforms.
+- Validate optimizer vector lengths for every EVT family and splice mode. Preserve exact Hachemeister fits when group levels differ greatly and reject non-finite estimates.
+- Make Gini summation deterministic across tied rows and reject double-lift means that underflow to zero. Keep B-spline weights finite on wide spans and evaluate the natural cubic right tail as a line.
+- Preserve thin layers and small tail probabilities in spliced Gamma–Pareto, fitted EVT and loss-adjustment expense calculations. Use analytic Gamma layer costs when the terms are well separated.
+- Recover underflowing Poisson and negative binomial Panjer seeds within a bounded self-convolution budget. Keep pricing’s no-tilt default and grid checks.
+- Compensate signed scenario totals and RMK prices, protect adjacent empirical probability bands, and reject unreliable signed Myers–Read means.
+- Retain small groups in Bühlmann–Straub, Hachemeister and Jewell variance estimates. Preserve representable classical credibility factors when the exposure ratio underflows.
+- Preserve small layer losses, rare-event distortion weights, and scale-independent allocation shares. Reject incompatible small grid steps and non-finite allocation results.
+- Guard GLMM workspace sizes, prediction overflow, double-lift outputs, and invalid severity and credibility parameters. Remove unit-dependent Gini tie and VIF thresholds.
+- Stabilize ISO credibility and opposing two-step trends. Reject overflowing schedule totals and unrepresentable trend results.
+
+### Tests
+- Add dense SciPy comparisons for the Poisson random-intercept GLMM, analytic layer checks, and Criterion tower and aggregate benchmarks.
+- Check all seven IRLS families against statsmodels, regularized and zero-modified counts against scalar likelihood equations, and credibility models against exact or analytic cases. Add signed allocation and compound count benchmarks.
+- Add pricing counterexamples, exhaustive three-scenario allocation checks, and aggregate comparisons with core. Expand the compiled WASM smoke test to cover every pricing export and scratch-buffer boundaries.
+
 ## [0.4.2] - 2026-12-04
 
 ### Changed

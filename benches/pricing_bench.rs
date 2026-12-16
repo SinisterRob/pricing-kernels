@@ -7,30 +7,28 @@ use pricing_kernels::prelude::*;
 fn bench_classification(c: &mut Criterion) {
     let mut group = c.benchmark_group("classification");
 
-    // 10x10 synthetic grid
-    let n_rows = 10;
-    let n_cols = 10;
-    let mut exposures = Vec::with_capacity(100);
-    let mut losses = Vec::with_capacity(100);
-    for i in 0..n_rows {
-        for j in 0..n_cols {
-            exposures.push(1000.0 + (i as f64 * 50.0) + (j as f64 * 30.0));
-            losses.push(100.0 * (1.0 + i as f64 * 0.1) * (1.0 + j as f64 * 0.05));
-        }
-    }
-
     let mb_opts = SolverOptions::default().with_max_iter(50).with_tol(1e-5);
-    group.bench_function("bailey_simon_10x10", |b| {
-        b.iter(|| {
-            bailey_simon_multiplicative(
-                black_box(n_rows),
-                black_box(n_cols),
-                black_box(&exposures),
-                black_box(&losses),
-                black_box(&mb_opts),
-            )
+    for (n_rows, n_cols) in [(10, 10), (64, 32)] {
+        let mut exposures = Vec::with_capacity(n_rows * n_cols);
+        let mut losses = Vec::with_capacity(n_rows * n_cols);
+        for i in 0..n_rows {
+            for j in 0..n_cols {
+                exposures.push(1000.0 + (i as f64 * 50.0) + (j as f64 * 30.0));
+                losses.push(100.0 * (1.0 + i as f64 * 0.1) * (1.0 + j as f64 * 0.05));
+            }
+        }
+        group.bench_function(format!("bailey_simon_{n_rows}x{n_cols}"), |b| {
+            b.iter(|| {
+                bailey_simon_multiplicative(
+                    black_box(n_rows),
+                    black_box(n_cols),
+                    black_box(&exposures),
+                    black_box(&losses),
+                    black_box(&mb_opts),
+                )
+            });
         });
-    });
+    }
 
     let grid = datasets::commercial_classification_grid();
     let design = [
@@ -389,12 +387,53 @@ fn bench_underwriting_risk(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_numerical(c: &mut Criterion) {
+    let mut group = c.benchmark_group("numerical");
+    let tower = LayerTower::try_new(
+        (0..16)
+            .map(|k| CommercialLayer::try_new(f64::from(k) * 25_000.0, 25_000.0, 0.8).unwrap())
+            .collect(),
+    )
+    .unwrap();
+    for (name, severity) in [
+        (
+            "gamma_tower_16",
+            SeverityDistribution::Gamma {
+                shape: 2.0,
+                scale: 50_000.0,
+            },
+        ),
+        (
+            "splice_tower_16",
+            SeverityDistribution::SplicedGammaPareto {
+                shape: 2.0,
+                scale: 50_000.0,
+                splice: 137_500.0,
+                tail_alpha: 2.2,
+            },
+        ),
+    ] {
+        group.bench_function(name, |b| {
+            b.iter(|| tower.total_expected_loss(black_box(&severity)).unwrap());
+        });
+    }
+    let freq = FrequencyDistribution::Poisson { lambda: 1000.0 };
+    group.bench_function("panjer_scaled_2048", |b| {
+        b.iter(|| panjer_recursion(black_box(freq), &[0.0, 1.0], 1.0, 2048).unwrap());
+    });
+    group.bench_function("fft_16384", |b| {
+        b.iter(|| fft_aggregate_loss(black_box(freq), &[0.0, 1.0], 1.0, 16384, None).unwrap());
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_classification,
     bench_credibility_and_trending,
     bench_experience_and_retro,
     bench_layers_and_reinsurance,
-    bench_underwriting_risk
+    bench_underwriting_risk,
+    bench_numerical
 );
 criterion_main!(benches);

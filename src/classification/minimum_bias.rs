@@ -127,7 +127,7 @@ fn validate_grid(
     losses: &[f64],
     max_iter: usize,
     tol: f64,
-) -> Result<(), PricingError> {
+) -> Result<(f64, f64), PricingError> {
     if n_rows == 0 || n_cols == 0 {
         return Err(PricingError::EmptyInput(
             "rows and columns must be non-zero",
@@ -151,55 +151,72 @@ fn validate_grid(
             "slice length does not match n_rows * n_cols",
         ));
     }
-    let mut total_weighted_loss = 0.0;
+    let mut max_weight = 0.0_f64;
+    let mut max_loss = 0.0_f64;
     for (&p, &a) in exposures.iter().zip(losses.iter()) {
         if !p.is_finite() || !a.is_finite() || p < 0.0 || a < 0.0 {
             return Err(PricingError::InvalidParameter(
                 "exposures and losses must be finite and non-negative",
             ));
         }
-        total_weighted_loss += p * a;
+        max_weight = max_weight.max(p);
+        if a > max_loss && p > 0.0 {
+            max_loss = a;
+        }
     }
-    if !(total_weighted_loss > 0.0) {
+    if max_loss == 0.0 {
         return Err(PricingError::NonPositiveValue(
             "total weighted loss must be positive",
         ));
     }
-    Ok(())
+    Ok((max_weight, max_loss))
 }
 
 fn compute_chi_squared(
-    n_rows: usize,
-    n_cols: usize,
     exposures: &[f64],
     losses: &[f64],
     base_rate: f64,
     r: &[f64],
     c: &[f64],
-) -> f64 {
+) -> Result<f64, PricingError> {
+    let rows = exposures
+        .chunks_exact(c.len())
+        .zip(losses.chunks_exact(c.len()));
     let mut chi_sq = 0.0;
-    for i in 0..n_rows {
-        for j in 0..n_cols {
-            let idx = i * n_cols + j;
-            let p = exposures[idx];
-            let a = losses[idx];
-            let fitted = base_rate * r[i] * c[j];
-            if fitted > 0.0 && p > 0.0 {
-                let diff = a - fitted;
-                chi_sq += p * (diff * diff) / fitted;
+    for ((weights, costs), &row) in rows.zip(r) {
+        for ((&p, &a), &column) in weights.iter().zip(costs).zip(c) {
+            if p == 0.0 {
+                continue;
             }
+            let fitted = base_rate * row * column;
+            if fitted == 0.0 && a == 0.0 {
+                continue;
+            }
+            let diff = a - fitted;
+            let term = p * (diff / fitted) * diff;
+            chi_sq += if term.is_finite() && (term != 0.0 || diff == 0.0) {
+                term
+            } else {
+                // Reorder extreme products when the ratio or weighted ratio overflows.
+                let residual = (a - fitted) / fitted.sqrt();
+                p * residual * residual
+            };
         }
     }
-    chi_sq
+    if !chi_sq.is_finite() {
+        return Err(PricingError::OutOfBounds(
+            "minimum bias chi-squared is not finite",
+        ));
+    }
+    Ok(chi_sq)
 }
 
 /// Normalize `(r, c)` against the first positive row/column, write normalized row
 /// relativities into `norm_r`, and return `(base_rate, max_diff)` vs previous iterate.
 fn normalize_and_diff(
-    r: &mut [f64],
+    r: &[f64],
     c: &mut [f64],
     norm_r: &mut [f64],
-    prev_r: &mut [f64],
     prev_c: &mut [f64],
     prev_base: &mut f64,
 ) -> Result<(f64, f64), PricingError> {
@@ -210,35 +227,33 @@ fn normalize_and_diff(
         .ok_or(PricingError::SingularMatrix(
             "all column relativities collapsed to zero",
         ))?;
-    for val in c.iter_mut() {
-        *val /= ref_c;
-    }
-    for val in r.iter_mut() {
-        *val *= ref_c;
-    }
-
-    let base_rate = r
-        .iter()
-        .copied()
-        .find(|&v| v > 0.0)
-        .ok_or(PricingError::SingularMatrix(
-            "all row relativities collapsed to zero",
-        ))?;
+    let base_rate =
+        r.iter()
+            .map(|&row| row * ref_c)
+            .find(|&v| v > 0.0)
+            .ok_or(PricingError::SingularMatrix(
+                "all row relativities collapsed to zero",
+            ))?;
+    let mut max_diff = (base_rate - *prev_base).abs() / base_rate;
+    let mut finite = base_rate.is_finite();
     for (dst, &src) in norm_r.iter_mut().zip(r.iter()) {
-        *dst = src / base_rate;
+        let prev = *dst;
+        *dst = (src * ref_c) / base_rate;
+        finite &= dst.is_finite();
+        max_diff = max_diff.max((*dst - prev).abs());
     }
-
-    let mut max_diff = (base_rate - *prev_base).abs() / base_rate.max(1.0);
-    for (&nr, &pr) in norm_r.iter().zip(prev_r.iter()) {
-        max_diff = max_diff.max((nr - pr).abs());
+    for (cv, prev) in c.iter_mut().zip(prev_c) {
+        *cv /= ref_c;
+        finite &= cv.is_finite();
+        max_diff = max_diff.max((*cv - *prev).abs());
+        *prev = *cv;
     }
-    for (&cv, &pc) in c.iter().zip(prev_c.iter()) {
-        max_diff = max_diff.max((cv - pc).abs());
+    if !finite {
+        return Err(PricingError::OutOfBounds(
+            "minimum bias relativities are not finite",
+        ));
     }
-
     *prev_base = base_rate;
-    prev_r.copy_from_slice(norm_r);
-    prev_c.copy_from_slice(c);
     Ok((base_rate, max_diff))
 }
 
@@ -259,69 +274,14 @@ pub fn bailey_simon_multiplicative(
     losses: &[f64],
     options: &SolverOptions,
 ) -> Result<MinimumBiasResult, PricingError> {
-    let SolverOptions { max_iter, tol } = *options;
-    validate_grid(n_rows, n_cols, exposures, losses, max_iter, tol)?;
-
-    let mut r = vec![1.0; n_rows];
-    let mut c = vec![1.0; n_cols];
-    let mut norm_r = vec![1.0; n_rows];
-    let mut prev_r = vec![1.0; n_rows];
-    let mut prev_c = vec![1.0; n_cols];
-    let mut prev_base = 0.0;
-
-    for iter in 1..=max_iter {
-        // 1. Update row factors: r_i = (sum_j P_ij * A_ij) / (sum_j P_ij * c_j)
-        for i in 0..n_rows {
-            let mut num = 0.0;
-            let mut den = 0.0;
-            for j in 0..n_cols {
-                let idx = i * n_cols + j;
-                let p = exposures[idx];
-                num += p * losses[idx];
-                den += p * c[j];
-            }
-            r[i] = if den > 0.0 { num / den } else { 0.0 };
-        }
-
-        // 2. Update column factors: c_j = (sum_i P_ij * A_ij) / (sum_i P_ij * r_i)
-        for j in 0..n_cols {
-            let mut num = 0.0;
-            let mut den = 0.0;
-            for i in 0..n_rows {
-                let idx = i * n_cols + j;
-                let p = exposures[idx];
-                num += p * losses[idx];
-                den += p * r[i];
-            }
-            c[j] = if den > 0.0 { num / den } else { 0.0 };
-        }
-
-        let (base_rate, max_diff) = normalize_and_diff(
-            &mut r,
-            &mut c,
-            &mut norm_r,
-            &mut prev_r,
-            &mut prev_c,
-            &mut prev_base,
-        )?;
-
-        if max_diff <= tol {
-            let chi_squared =
-                compute_chi_squared(n_rows, n_cols, exposures, losses, base_rate, &norm_r, &c);
-            return Ok(MinimumBiasResult {
-                relativities_dim1: norm_r,
-                relativities_dim2: c,
-                base_rate,
-                iterations: iter,
-                max_diff,
-                chi_squared,
-            });
-        }
-    }
-
-    Err(PricingError::NonConvergence(
-        "Bailey multiplicative minimum bias failed to converge within max_iter",
-    ))
+    fit_minimum_bias(
+        n_rows,
+        n_cols,
+        exposures,
+        losses,
+        options,
+        Criterion::Balance,
+    )
 }
 
 /// Fit a two-dimensional multiplicative rating model using the original
@@ -338,59 +298,134 @@ pub fn bailey_simon_chi_squared(
     losses: &[f64],
     options: &SolverOptions,
 ) -> Result<MinimumBiasResult, PricingError> {
-    let SolverOptions { max_iter, tol } = *options;
-    validate_grid(n_rows, n_cols, exposures, losses, max_iter, tol)?;
+    fit_minimum_bias(
+        n_rows,
+        n_cols,
+        exposures,
+        losses,
+        options,
+        Criterion::ChiSquared,
+    )
+}
 
+#[derive(Clone, Copy)]
+enum Criterion {
+    Balance,
+    ChiSquared,
+}
+
+// Keep small positive costs even when their squares round to zero.
+fn chi_factor<'a>(cells: impl Iterator<Item = ((&'a f64, &'a f64), &'a f64)>, scale: f64) -> f64 {
+    let mut norm = 0.0_f64;
+    let mut denominator = 0.0;
+    for ((&weight, &cost), &other) in cells {
+        if weight > 0.0 && other > 0.0 {
+            denominator += weight * other;
+            norm = norm.hypot(weight.sqrt() * (cost / scale) / other.sqrt());
+        }
+    }
+    if denominator == 0.0 {
+        0.0
+    } else {
+        norm / denominator.sqrt()
+    }
+}
+
+fn fit_minimum_bias(
+    n_rows: usize,
+    n_cols: usize,
+    exposures: &[f64],
+    losses: &[f64],
+    options: &SolverOptions,
+    criterion: Criterion,
+) -> Result<MinimumBiasResult, PricingError> {
+    let SolverOptions { max_iter, tol } = *options;
+    let (weight_scale, cost_scale) =
+        validate_grid(n_rows, n_cols, exposures, losses, max_iter, tol)?;
+    // A common exposure multiplier cancels from every update. Only copy the
+    // weights when their magnitude puts weighted sums at risk.
+    let scaled_weights;
+    let weights = if (f64::MIN_POSITIVE.sqrt()..=f64::MAX.sqrt()).contains(&weight_scale) {
+        exposures
+    } else {
+        scaled_weights = exposures
+            .iter()
+            .map(|w| w / weight_scale)
+            .collect::<Vec<_>>();
+        &scaled_weights
+    };
+    let rows = weights
+        .chunks_exact(n_cols)
+        .zip(losses.chunks_exact(n_cols));
     let mut r = vec![1.0; n_rows];
     let mut c = vec![1.0; n_cols];
     let mut norm_r = vec![1.0; n_rows];
-    let mut prev_r = vec![1.0; n_rows];
     let mut prev_c = vec![1.0; n_cols];
     let mut prev_base = 0.0;
+    // Balance numerators are observed margins, independent of the current fit.
+    let mut row_totals = Vec::new();
+    let mut column_totals = Vec::new();
+    let mut denominators = Vec::new();
+    if matches!(criterion, Criterion::Balance) {
+        row_totals.reserve(n_rows);
+        column_totals.resize(n_cols, 0.0);
+        denominators.resize(n_cols, 0.0);
+        let inverse_scale = cost_scale.recip();
+        for (w, a) in rows.clone() {
+            let mut total = 0.0;
+            for ((&weight, &cost), column) in w.iter().zip(a).zip(&mut column_totals) {
+                if weight > 0.0 {
+                    // Fall back to division for extreme scales with an unusable reciprocal.
+                    let scaled_cost = if inverse_scale.is_normal() {
+                        cost * inverse_scale
+                    } else {
+                        cost / cost_scale
+                    };
+                    let loss = weight * scaled_cost;
+                    total += loss;
+                    *column += loss;
+                }
+            }
+            row_totals.push(total);
+        }
+    }
 
     for iter in 1..=max_iter {
-        for i in 0..n_rows {
-            let mut num = 0.0;
-            let mut den = 0.0;
-            for j in 0..n_cols {
-                let idx = i * n_cols + j;
-                let p = exposures[idx];
-                if p > 0.0 && c[j] > 0.0 {
-                    let a = losses[idx];
-                    num += p * (a * a) / c[j];
-                    den += p * c[j];
+        match criterion {
+            Criterion::Balance => {
+                denominators.fill(0.0);
+                for (((w, _), &total), row) in rows.clone().zip(&row_totals).zip(&mut r) {
+                    let den: f64 = w.iter().zip(&c).map(|(p, col)| p * col).sum();
+                    *row = if den > 0.0 { total / den } else { 0.0 };
+                    for (col, &weight) in denominators.iter_mut().zip(w) {
+                        *col += weight * *row;
+                    }
+                }
+                for ((col, &total), &den) in c.iter_mut().zip(&column_totals).zip(&denominators) {
+                    *col = if den > 0.0 { total / den } else { 0.0 };
                 }
             }
-            r[i] = if den > 0.0 { (num / den).sqrt() } else { 0.0 };
-        }
-
-        for j in 0..n_cols {
-            let mut num = 0.0;
-            let mut den = 0.0;
-            for i in 0..n_rows {
-                let idx = i * n_cols + j;
-                let p = exposures[idx];
-                if p > 0.0 && r[i] > 0.0 {
-                    let a = losses[idx];
-                    num += p * (a * a) / r[i];
-                    den += p * r[i];
+            Criterion::ChiSquared => {
+                for ((w, a), row) in rows.clone().zip(&mut r) {
+                    *row = chi_factor(w.iter().zip(a).zip(&c), cost_scale);
+                }
+                for (j, col) in c.iter_mut().enumerate() {
+                    let cells = weights.iter().zip(losses).skip(j).step_by(n_cols);
+                    *col = chi_factor(cells.zip(&r), cost_scale);
                 }
             }
-            c[j] = if den > 0.0 { (num / den).sqrt() } else { 0.0 };
         }
 
-        let (base_rate, max_diff) = normalize_and_diff(
-            &mut r,
-            &mut c,
-            &mut norm_r,
-            &mut prev_r,
-            &mut prev_c,
-            &mut prev_base,
-        )?;
-
+        let (base_rate, max_diff) =
+            normalize_and_diff(&r, &mut c, &mut norm_r, &mut prev_c, &mut prev_base)?;
         if max_diff <= tol {
-            let chi_squared =
-                compute_chi_squared(n_rows, n_cols, exposures, losses, base_rate, &norm_r, &c);
+            let base_rate = base_rate * cost_scale;
+            if !base_rate.is_finite() || base_rate == 0.0 {
+                return Err(PricingError::OutOfBounds(
+                    "minimum bias base rate outside floating-point range",
+                ));
+            }
+            let chi_squared = compute_chi_squared(exposures, losses, base_rate, &norm_r, &c)?;
             return Ok(MinimumBiasResult {
                 relativities_dim1: norm_r,
                 relativities_dim2: c,
@@ -402,7 +437,12 @@ pub fn bailey_simon_chi_squared(
         }
     }
 
-    Err(PricingError::NonConvergence(
-        "Bailey-Simon chi-squared minimum bias failed to converge within max_iter",
-    ))
+    Err(PricingError::NonConvergence(match criterion {
+        Criterion::Balance => {
+            "Bailey multiplicative minimum bias failed to converge within max_iter"
+        }
+        Criterion::ChiSquared => {
+            "Bailey-Simon chi-squared minimum bias failed to converge within max_iter"
+        }
+    }))
 }

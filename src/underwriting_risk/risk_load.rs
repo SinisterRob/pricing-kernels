@@ -98,7 +98,8 @@ impl DistortionOperator {
         let val = match self {
             Self::ProportionalHazards { rho } => s.powf(1.0 / rho),
             Self::Wang { lambda } => normal_cdf_exact(normal_inv_cdf(s) + lambda),
-            Self::DualPower { alpha } => 1.0 - (1.0 - s).powf(alpha),
+            Self::DualPower { alpha: 1.0 } => s,
+            Self::DualPower { alpha } => -(alpha * (-s).ln_1p()).exp_m1(),
             Self::Tvar { alpha } => (s / (1.0 - alpha)).min(1.0),
         };
         Ok(val.clamp(0.0, 1.0))
@@ -175,12 +176,21 @@ pub fn distortion_price_discrete(
     }
 
     let risk_load = price - expected_loss;
-    let risk_load_ratio = if expected_loss.abs() > 1e-15 {
-        risk_load / expected_loss
-    } else {
+    let risk_load_ratio = if expected_loss == 0.0 {
         0.0
+    } else {
+        risk_load / expected_loss
     };
 
+    if !expected_loss.is_finite()
+        || !price.is_finite()
+        || !risk_load.is_finite()
+        || !risk_load_ratio.is_finite()
+    {
+        return Err(PricingError::OutOfBounds(
+            "distortion pricing overflowed floating-point range",
+        ));
+    }
     Ok(DistortionPricingResult {
         expected_loss,
         risk_adjusted_price: price,
@@ -348,45 +358,20 @@ pub struct RmkPricingResult {
 /// using a concave distortion operator applied to the portfolio aggregate `S_k = sum_i X_{i, k}`.
 ///
 /// Ties in aggregate loss `S_k` receive symmetric averaged distortion weights so the result
-/// is strictly permutation-invariant and satisfies exact portfolio additivity
-/// `sum_i line_prices[i] == portfolio_price`.
+/// is permutation-invariant up to rounding. Price the portfolio from its
+/// scenario totals so cancellation in individual prices cannot erase its value.
 pub fn rmk_risk_adjusted_pricing(
     lines: &[&[f64]],
     distortion: DistortionOperator,
 ) -> Result<RmkPricingResult, PricingError> {
     distortion.validate()?;
-    if lines.is_empty() {
-        return Err(PricingError::EmptyInput(
-            "at least one line of business is required",
-        ));
-    }
-    let n = lines[0].len();
-    if n == 0 {
-        return Err(PricingError::EmptyInput(
-            "scenario vectors must be non-empty",
-        ));
-    }
-    for line in lines {
-        if line.len() != n {
-            return Err(PricingError::DimensionMismatch(
-                "all lines must have the same number of scenarios",
-            ));
-        }
-        if line.iter().any(|v| !v.is_finite()) {
-            return Err(PricingError::InvalidParameter(
-                "scenario values must be finite",
-            ));
-        }
-    }
-
+    let n = super::capital::validate_lines(lines)?;
     let d = lines.len();
-    let mut agg = vec![0.0; n];
-    for line in lines {
-        for (k, &v) in line.iter().enumerate() {
-            agg[k] += v;
-        }
-    }
+    let agg = super::capital::portfolio_totals(lines);
 
+    if agg.iter().any(|v| !v.is_finite()) {
+        return Err(PricingError::OutOfBounds("RMK scenario total overflowed"));
+    }
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&a, &b| agg[a].total_cmp(&agg[b]));
 
@@ -413,31 +398,46 @@ pub fn rmk_risk_adjusted_pricing(
     let mut line_prices = Vec::with_capacity(d);
     let mut line_risk_loads = Vec::with_capacity(d);
 
-    let inv_n = 1.0 / nf;
-    let mut portfolio_expected_loss = 0.0;
-    let mut portfolio_price = 0.0;
+    let expected = |values: &[f64]| {
+        actuarial_core::distribution::mean(values)
+            .map_err(|_| PricingError::OutOfBounds("RMK expected loss overflowed"))
+    };
+    let weighted = |values: &[f64]| {
+        super::capital::signed_sum(values.iter().zip(&weights).map(|(&x, &w)| x * w))
+    };
+    let portfolio_expected_loss = expected(&agg)?;
+    let portfolio_price = weighted(&agg);
 
     for line in lines {
-        let mean: f64 = line.iter().sum::<f64>() * inv_n;
-        let price: f64 = line.iter().zip(weights.iter()).map(|(&x, &w)| x * w).sum();
+        let mean = expected(line)?;
+        let price = weighted(line);
         line_expected_losses.push(mean);
         line_prices.push(price);
         line_risk_loads.push(price - mean);
-        portfolio_expected_loss += mean;
-        portfolio_price += price;
     }
 
     let portfolio_risk_load = portfolio_price - portfolio_expected_loss;
-    let risk_load_shares = line_risk_loads
+    let risk_load_shares: Vec<f64> = line_risk_loads
         .iter()
         .map(|&r| {
-            if portfolio_risk_load.abs() > 1e-15 {
-                r / portfolio_risk_load
-            } else {
+            if portfolio_risk_load == 0.0 {
                 0.0
+            } else {
+                r / portfolio_risk_load
             }
         })
         .collect();
+
+    if !portfolio_risk_load.is_finite()
+        || !line_risk_loads
+            .iter()
+            .chain(&risk_load_shares)
+            .all(|v| v.is_finite())
+    {
+        return Err(PricingError::OutOfBounds(
+            "RMK pricing overflowed floating-point range",
+        ));
+    }
 
     Ok(RmkPricingResult {
         portfolio_expected_loss,
