@@ -1,6 +1,6 @@
 # Pricing kernel source review · 2026-12-15
 
-The latest [optimizer review](optimization.md) covers severity and EVT fitting, the Bailey balance benchmark and remaining compiler findings. Earlier reviews cover [classification](classification.md), [GLMs and FFT](glm-fft.md), [bounds checks](bounds-sprint.md) and [layers and GLMM](layers-glmm.md).
+The [WASM boundary review](wasm-boundary.md) covers all 12 C exports and the compiled browser tests. The MIR screen passed with zero panic candidates and zero FFI findings in all four builds. Earlier reviews cover [the remaining bounds findings](remaining-bounds.md), [count models](count-likelihoods.md), [credibility and severity grids](moments.md), [optimizers](optimization.md), [classification](classification.md), [GLMs and FFT](glm-fft.md), [bounds checks](bounds-sprint.md) and [layers and GLMM](layers-glmm.md).
 
 **Follow-up** — The [numerical review](numerical-review.md) records the move to published core 0.2.3, aggregate consolidation, signed scenarios and independent statistical comparisons. The findings and [verification record](verification.md) below describe the first pass.
 

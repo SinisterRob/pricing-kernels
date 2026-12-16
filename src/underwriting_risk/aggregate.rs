@@ -13,8 +13,10 @@
 
 use crate::error::PricingError;
 use crate::layers::SeverityDistribution;
+use crate::validate::{require_finite, require_non_negative, require_positive};
 use actuarial_core::aggregate_loss as core_agg;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::f64::consts::TAU;
 
 /// Maximum probability mass (and maximum relative mean error) an aggregate grid may lose to
@@ -84,11 +86,7 @@ impl FrequencyDistribution {
     pub fn validate(self) -> Result<(), PricingError> {
         match self {
             Self::Poisson { lambda } => {
-                if !lambda.is_finite() || !(lambda > 0.0) {
-                    return Err(PricingError::NonPositiveValue(
-                        "Poisson lambda must be finite and positive",
-                    ));
-                }
+                require_positive(lambda, "Poisson lambda must be finite and positive")?;
             }
             Self::Binomial { m, q } => {
                 if m == 0 || !q.is_finite() || !(q > 0.0) || !(q < 1.0) {
@@ -197,21 +195,13 @@ impl AggregateLossDistribution {
 
     /// Construct from a validated grid spacing `step > 0` and probability mass vector.
     pub fn from_pmf(step: f64, pmf: Vec<f64>) -> Result<Self, PricingError> {
-        if !step.is_finite() || !(step > 0.0) {
-            return Err(PricingError::NonPositiveValue(
-                "grid step must be finite and positive",
-            ));
-        }
+        require_positive(step, "grid step must be finite and positive")?;
         if pmf.is_empty() {
             return Err(PricingError::EmptyInput("pmf must not be empty"));
         }
         let mut mean = 0.0;
         for (k, &p) in pmf.iter().enumerate() {
-            if !p.is_finite() || !(p >= 0.0) {
-                return Err(PricingError::InvalidParameter(
-                    "pmf probabilities must be finite and non-negative",
-                ));
-            }
+            require_non_negative(p, "pmf probabilities must be finite and non-negative")?;
             let x = (k as f64) * step;
             mean += p * x;
         }
@@ -250,9 +240,7 @@ impl AggregateLossDistribution {
 
     /// Exceedance probability `P(S > x)` evaluated on the discrete grid.
     pub fn exceedance_probability(&self, x: f64) -> Result<f64, PricingError> {
-        if !x.is_finite() {
-            return Err(PricingError::InvalidParameter("threshold x must be finite"));
-        }
+        require_finite(x, "threshold x must be finite")?;
         if x < 0.0 {
             return Ok(self.pmf.iter().sum::<f64>().clamp(0.0, 1.0));
         }
@@ -396,46 +384,51 @@ pub fn discretize_severity_mean_preserving(
     n_bins: usize,
 ) -> Result<Vec<f64>, PricingError> {
     dist.validate()?;
-    if !step.is_finite() || !(step > 0.0) {
-        return Err(PricingError::NonPositiveValue(
-            "discretization step must be finite and positive",
-        ));
-    }
+    require_positive(step, "discretization step must be finite and positive")?;
     if !(2..=MAX_AGGREGATE_GRID_SIZE).contains(&n_bins) {
         return Err(PricingError::InvalidParameter(
             "n_bins must be in 2..=4_194_304",
         ));
     }
 
-    let mut lev = Vec::with_capacity(n_bins);
-    lev.push(0.0);
-    for j in 1..n_bins {
-        lev.push(dist.limited_expected_value((j as f64) * step)?);
+    if !((n_bins - 1) as f64 * step).is_finite() {
+        return Err(PricingError::OutOfBounds(
+            "severity grid endpoint is not finite",
+        ));
     }
-    Ok(mean_preserving_pmf_from_lev(&lev, step))
+
+    // Like actuarial-core, integrate each layer directly. Pricing also supports
+    // two bins, rate-parameterized exponentials and spliced severities.
+    let layers = (0..n_bins - 1).map(|j| dist.layer_expected_loss(j as f64 * step, step));
+    pmf_from_layers(step, layers)
 }
 
-/// Klugman–Panjer–Willmot mean-preserving (local moment matching, order 1) PMF from limited
-/// expected values `lev[j] = E[X ^ (j * step)]` (`lev[0] = 0`).
-///
-/// `f_0 = 1 - lev[1] / h`, `f_j = (2 lev[j] - lev[j-1] - lev[j+1]) / h`, and the remaining tail
-/// mass is folded into the last bin, so `sum_j j h f_j = lev[n - 1]` telescopes exactly.
-pub(crate) fn mean_preserving_pmf_from_lev(lev: &[f64], step: f64) -> Vec<f64> {
-    let n_bins = lev.len();
-    let mut pmf = vec![0.0; n_bins];
-    if n_bins < 2 {
-        if let Some(first) = pmf.first_mut() {
-            *first = 1.0;
+/// The mass above grid point j is L_j / step, where L_j is the expected
+/// loss in the next layer. Differences telescope to the capped first moment.
+/// The last mass is the final layer itself divided by the width, which can
+/// remain positive even if the earlier probabilities already sum to one.
+pub(super) fn pmf_from_layers(
+    step: f64,
+    layers: impl ExactSizeIterator<Item = Result<f64, PricingError>>,
+) -> Result<Vec<f64>, PricingError> {
+    let mut pmf = Vec::with_capacity(layers.len() + 1);
+    let mut previous = step;
+    for layer in layers {
+        let loss = layer?;
+        // Limited means from a bounded event model can differ by a few ulps.
+        // Only trim rounding noise, never silently accept an invalid tail.
+        if !loss.is_finite()
+            || loss < -AGGREGATE_GRID_TOLERANCE * step
+            || loss - previous > AGGREGATE_GRID_TOLERANCE * step
+        {
+            return Err(PricingError::OutOfBounds("invalid severity layer sequence"));
         }
-        return pmf;
+        let next = loss.clamp(0.0, previous);
+        pmf.push((previous - next) / step);
+        previous = next;
     }
-    pmf[0] = (1.0 - lev[1] / step).clamp(0.0, 1.0);
-    for j in 1..(n_bins - 1) {
-        pmf[j] = ((2.0 * lev[j] - lev[j - 1] - lev[j + 1]) / step).max(0.0);
-    }
-    let prefix_sum: f64 = pmf[..(n_bins - 1)].iter().sum();
-    pmf[n_bins - 1] = (1.0 - prefix_sum).max(0.0);
-    pmf
+    pmf.push(previous / step);
+    Ok(pmf)
 }
 
 /// Exact mean `E[X] = sum_k k h f_k` of a discrete severity PMF on grid spacing `step`.
@@ -488,17 +481,13 @@ fn check_grid_adequacy(
 /// the grid-truncation errors of the aggregate kernels). Accepted rounding-level deficits or
 /// excesses are removed by dividing by the total, so the aggregate guards measure grid
 /// truncation / aliasing only.
-fn normalized_severity_pmf(severity_pmf: &[f64]) -> Result<Vec<f64>, PricingError> {
+fn normalized_severity_pmf(severity_pmf: &[f64]) -> Result<Cow<'_, [f64]>, PricingError> {
     if severity_pmf.is_empty() {
         return Err(PricingError::EmptyInput("severity_pmf must not be empty"));
     }
     let mut sum = 0.0;
     for &p in severity_pmf {
-        if !p.is_finite() || !(p >= 0.0) {
-            return Err(PricingError::InvalidParameter(
-                "severity_pmf entries must be finite and non-negative",
-            ));
-        }
+        require_non_negative(p, "severity_pmf entries must be finite and non-negative")?;
         sum += p;
     }
     if !((sum - 1.0).abs() <= AGGREGATE_GRID_TOLERANCE) {
@@ -507,9 +496,59 @@ fn normalized_severity_pmf(severity_pmf: &[f64]) -> Result<Vec<f64>, PricingErro
         ));
     }
     if sum == 1.0 {
-        return Ok(severity_pmf.to_vec());
+        return Ok(Cow::Borrowed(severity_pmf));
     }
     Ok(severity_pmf.iter().map(|&p| p / sum).collect())
+}
+
+// A fixed positive claim amount puts the count law directly on a sublattice.
+// Start at the mode so neither the seed nor the intermediate weights overflow.
+// Only normalize when the omitted tail is negligible: for first omitted count m,
+// P(N >= m) <= exp(-(m - lambda)^2 / (2m)) <= exp(-50). Otherwise leave
+// truncation, aliasing and extreme-scale errors to the general engines.
+fn poisson_lattice(
+    freq: FrequencyDistribution,
+    severity: &[f64],
+    step: f64,
+    n: usize,
+) -> Option<Vec<f64>> {
+    let FrequencyDistribution::Poisson { lambda } = freq else {
+        return None;
+    };
+    let mut support = severity.iter().enumerate().filter(|&(_, &p)| p > 0.0);
+    let (stride, &mass) = support.next()?;
+    if stride == 0 || mass != 1.0 || support.next().is_some() {
+        return None;
+    }
+    let m = n.div_ceil(stride) as f64;
+    if m - lambda < 10.0 * m.sqrt() || !(n as f64 * step).powi(2).is_normal() {
+        return None;
+    }
+
+    let mut pmf = vec![0.0; n];
+    let mode = lambda as usize;
+    pmf[mode * stride] = 1.0;
+    let mut weight = 1.0;
+    for k in (1..=mode).rev() {
+        weight *= k as f64 / lambda;
+        if weight == 0.0 {
+            break;
+        }
+        pmf[(k - 1) * stride] = weight;
+    }
+    weight = 1.0;
+    for (k, bin) in pmf.iter_mut().step_by(stride).enumerate().skip(mode + 1) {
+        weight *= lambda / k as f64;
+        if weight == 0.0 {
+            break;
+        }
+        *bin = weight;
+    }
+    let sum = pmf.iter().sum::<f64>();
+    for bin in pmf.iter_mut().step_by(stride) {
+        *bin /= sum;
+    }
+    Some(pmf)
 }
 
 /// Exact Panjer `(a, b, 0)` compound aggregate loss recursion (Panjer 1981).
@@ -520,7 +559,9 @@ fn normalized_severity_pmf(severity_pmf: &[f64]) -> Result<Vec<f64>, PricingErro
 /// The recursion is exact on grid points `0..n_steps`; mass beyond `(n_steps - 1) * step` is
 /// truncated. Returns [`PricingError::OutOfBounds`] if the lost mass `1 - sum g_k` or the
 /// relative mean deficit versus `E[N] E[X]` exceeds [`AGGREGATE_GRID_TOLERANCE`].
-/// Core can recover underflowing Poisson and negative binomial seeds by scaling
+/// With fixed-size claims and a well-resolved grid, Poisson counts can be
+/// evaluated directly from the mode, subject to the same scaling budget.
+/// Core can recover other underflowing Poisson and negative binomial seeds by scaling
 /// and squaring. If the required self-convolutions exceed the work limit, use
 /// [`fft_aggregate_loss`] instead.
 pub fn panjer_recursion(
@@ -531,12 +572,8 @@ pub fn panjer_recursion(
 ) -> Result<AggregateLossDistribution, PricingError> {
     freq.validate()?;
     let severity = normalized_severity_pmf(severity_pmf)?;
-    let severity_pmf = severity.as_slice();
-    if !step.is_finite() || !(step > 0.0) {
-        return Err(PricingError::NonPositiveValue(
-            "step must be finite and positive",
-        ));
-    }
+    let severity_pmf = severity.as_ref();
+    require_positive(step, "step must be finite and positive")?;
     if n_steps == 0 || n_steps > MAX_AGGREGATE_GRID_SIZE {
         return Err(PricingError::InvalidParameter(
             "n_steps must be in 1..=4_194_304",
@@ -553,20 +590,29 @@ pub fn panjer_recursion(
             .min(core_agg::PanjerOptions::default().max_scaling_squaring_steps as usize)
             as u32,
     };
-    // Pricing also accepts a single retained bin. Check that bin alone below.
-    let mut g = core_agg::panjer_recursion_with_options(
-        freq.to_core(),
-        severity_pmf,
-        step,
-        n_steps.max(2),
-        &options,
-    )
-    .map_err(|_| {
-        PricingError::OutOfBounds(
-            "Panjer numerical or scaling limit exceeded; use fft_aggregate_loss",
+    // Keep the same scaling limit as core even if we can avoid self-convolution.
+    let mut g = if let FrequencyDistribution::Poisson { lambda } = freq
+        && lambda > -options.min_ln_g0
+        && lambda <= -options.min_ln_g0 * f64::from(options.max_scaling_squaring_steps).exp2()
+        && let Some(pmf) = poisson_lattice(freq, severity_pmf, step, n_steps)
+    {
+        pmf
+    } else {
+        // Pricing also accepts a single retained bin. Check that bin alone below.
+        core_agg::panjer_recursion_with_options(
+            freq.to_core(),
+            severity_pmf,
+            step,
+            n_steps.max(2),
+            &options,
         )
-    })?
-    .pmf;
+        .map_err(|_| {
+            PricingError::OutOfBounds(
+                "Panjer numerical or scaling limit exceeded; use fft_aggregate_loss",
+            )
+        })?
+        .pmf
+    };
     g.truncate(n_steps);
     let dist = AggregateLossDistribution::from_pmf(step, g)?;
     check_grid_adequacy(
@@ -652,6 +698,9 @@ pub(crate) fn radix2_fft(
 /// Compound aggregate loss distribution via exponentially tilted radix-2 FFT
 /// (Robertson 1992 / Embrechts & Frei 2009).
 ///
+/// For untilted Poisson counts with a fixed positive claim amount and negligible
+/// truncation, evaluate the count law directly before applying the same noise floor.
+///
 /// - `fft_size`: Must be a power of two `>= severity_pmf.len()`.
 /// - `tilt`: Optional exponential tilt `theta >= 0` (`f_tilde_k = exp(-theta * k) * f_k`)
 ///   to suppress circular wrap-around aliasing. Use `None` for no tilting (`theta = 0`).
@@ -681,12 +730,8 @@ pub fn fft_aggregate_loss(
 ) -> Result<AggregateLossDistribution, PricingError> {
     freq.validate()?;
     let severity = normalized_severity_pmf(severity_pmf)?;
-    let severity_pmf = severity.as_slice();
-    if !step.is_finite() || !(step > 0.0) {
-        return Err(PricingError::NonPositiveValue(
-            "step must be finite and positive",
-        ));
-    }
+    let severity_pmf = severity.as_ref();
+    require_positive(step, "step must be finite and positive")?;
     if fft_size < 2
         || !fft_size.is_power_of_two()
         || fft_size < severity_pmf.len()
@@ -697,11 +742,7 @@ pub fn fft_aggregate_loss(
         ));
     }
     let theta = tilt.unwrap_or(0.0);
-    if !theta.is_finite() || !(theta >= 0.0) {
-        return Err(PricingError::InvalidParameter(
-            "tilt parameter must be finite and non-negative",
-        ));
-    }
+    require_non_negative(theta, "tilt parameter must be finite and non-negative")?;
     if theta * (fft_size as f64) > 700.0 {
         return Err(PricingError::OutOfBounds(
             "tilt * fft_size exceeds safe exponential range (700.0)",
@@ -709,7 +750,11 @@ pub fn fft_aggregate_loss(
     }
 
     // Core's None requests automatic tilting. Pricing's None means no tilt.
-    let mut pmf =
+    let mut pmf = if theta == 0.0
+        && let Some(pmf) = poisson_lattice(freq, severity_pmf, step, fft_size)
+    {
+        pmf
+    } else {
         core_agg::fft_aggregate_loss(freq.to_core(), severity_pmf, step, fft_size, Some(theta))
             .map_err(|err| match err {
                 // The untilted moments can overflow before pricing sees the PMF.
@@ -718,11 +763,18 @@ pub fn fft_aggregate_loss(
                 ),
                 _ => err.into(),
             })?
-            .pmf;
+            .pmf
+    };
     let peak = pmf
         .iter()
         .enumerate()
-        .map(|(k, p)| p * (-theta * k as f64).exp())
+        .map(|(k, &p)| {
+            if theta == 0.0 {
+                p
+            } else {
+                p * (-theta * k as f64).exp()
+            }
+        })
         .fold(0.0, f64::max);
     let log2_n = f64::from(fft_size.trailing_zeros());
     let tilted_noise = FFT_ROUNDOFF_SAFETY_FACTOR * log2_n * f64::EPSILON * peak;
@@ -797,11 +849,10 @@ pub fn convolve_independent_aggregates(
         ));
     }
     let step = first.step;
-    if !step.is_finite() || !(step > 0.0) {
-        return Err(PricingError::NonPositiveValue(
-            "aggregate component grid step must be finite and positive",
-        ));
-    }
+    require_positive(
+        step,
+        "aggregate component grid step must be finite and positive",
+    )?;
     let mut combined_support = 1usize;
     for comp in components {
         if !comp.step.is_finite() || (comp.step - step).abs() > 1e-12 * step.max(comp.step) {

@@ -10,6 +10,7 @@
 //!   CAS Monograph No. 15, §3 & §5.
 
 use crate::error::PricingError;
+use crate::numerics::{CompensatedSum, compensated_sum};
 use actuarial_core::capital_allocation as allocation;
 pub use allocation::{EulerAllocationResult, MyersReadAllocationResult};
 use serde::{Deserialize, Serialize};
@@ -51,33 +52,11 @@ impl TryFrom<ScenarioMatrixRepr> for ScenarioMatrix {
 impl ScenarioMatrix {
     /// Construct and validate a [`ScenarioMatrix`] from named per-line scenario vectors.
     pub fn try_new(line_names: Vec<String>, lines: Vec<Vec<f64>>) -> Result<Self, PricingError> {
-        if lines.is_empty() {
-            return Err(PricingError::EmptyInput(
-                "at least one line of business is required",
-            ));
-        }
+        let n_scenarios = validate_lines(&lines)?;
         if line_names.len() != lines.len() {
             return Err(PricingError::DimensionMismatch(
                 "line_names length must match number of lines",
             ));
-        }
-        let n_scenarios = lines[0].len();
-        if n_scenarios == 0 {
-            return Err(PricingError::EmptyInput(
-                "scenario vectors must be non-empty",
-            ));
-        }
-        for line in &lines {
-            if line.len() != n_scenarios {
-                return Err(PricingError::DimensionMismatch(
-                    "all lines must have the same number of scenarios",
-                ));
-            }
-            if line.iter().any(|v| !v.is_finite()) {
-                return Err(PricingError::InvalidParameter(
-                    "scenario values must be finite",
-                ));
-            }
         }
         Ok(Self {
             line_names,
@@ -146,37 +125,54 @@ impl ScenarioMatrix {
     }
 }
 
-// Core keeps its summation helpers private. Apply Neumaier compensation
-// to pricing's own scenario totals and RMK weighted sums as well.
 pub(super) fn signed_sum(values: impl Iterator<Item = f64> + Clone) -> f64 {
-    fn sum(values: impl Iterator<Item = f64>, divisor: f64) -> f64 {
-        let (mut total, mut correction) = (0.0_f64, 0.0);
-        for value in values {
-            let x = value / divisor;
-            let next = total + x;
-            correction += if total.abs() >= x.abs() {
-                (total - next) + x
-            } else {
-                (x - next) + total
-            };
-            total = next;
-        }
-        (total + correction) * divisor
-    }
-    let value = sum(values.clone(), 1.0);
+    let value = compensated_sum(values.clone());
     if value.is_finite() {
         value
     } else {
         // A partial sum can overflow even if the signed total is finite.
         let divisor = values.clone().count().next_power_of_two() as f64;
-        sum(values, divisor)
+        compensated_sum(values.map(|x| x / divisor)) * divisor
     }
 }
 
+/// Callers validate rectangular inputs before aggregating. Like core's
+/// allocation kernels, traverse each line in contiguous blocks.
 pub(super) fn portfolio_totals(lines: &[&[f64]]) -> Vec<f64> {
-    (0..lines[0].len())
-        .map(|i| signed_sum(lines.iter().map(|line| line[i])))
-        .collect()
+    const BLOCK: usize = 128;
+    let n = match lines {
+        [] => return Vec::new(),
+        [one] => return one.to_vec(),
+        [a, b] => return a.iter().zip(*b).map(|(x, y)| x + y).collect(),
+        [first, ..] => first.len(),
+    };
+    let mut totals = vec![0.0; n];
+    for (block, out) in totals.chunks_mut(BLOCK).enumerate() {
+        let start = block * BLOCK;
+        let sum_block = |divisor: f64| {
+            let mut sums = [CompensatedSum::default(); BLOCK];
+            for line in lines {
+                for (sum, &x) in sums.iter_mut().zip(line.iter().skip(start)) {
+                    sum.add(x / divisor);
+                }
+            }
+            sums
+        };
+        for (slot, sum) in out.iter_mut().zip(sum_block(1.0)) {
+            *slot = sum.total();
+        }
+        if out.iter().any(|x| !x.is_finite()) {
+            // Only replace overflowing columns. A neighbouring subnormal
+            // total could otherwise disappear during the scaled retry.
+            let divisor = lines.len().next_power_of_two() as f64;
+            for (slot, sum) in out.iter_mut().zip(sum_block(divisor)) {
+                if !slot.is_finite() {
+                    *slot = sum.total() * divisor;
+                }
+            }
+        }
+    }
+    totals
 }
 
 fn validate_samples(samples: &[f64]) -> Result<(), PricingError> {
@@ -191,19 +187,18 @@ fn validate_samples(samples: &[f64]) -> Result<(), PricingError> {
     Ok(())
 }
 
-pub(super) fn validate_lines(lines: &[&[f64]]) -> Result<usize, PricingError> {
-    if lines.is_empty() {
-        return Err(PricingError::EmptyInput(
-            "at least one line of business is required",
-        ));
-    }
-    let n = lines[0].len();
+pub(super) fn validate_lines(lines: &[impl AsRef<[f64]>]) -> Result<usize, PricingError> {
+    let first = lines.first().ok_or(PricingError::EmptyInput(
+        "at least one line of business is required",
+    ))?;
+    let n = first.as_ref().len();
     if n == 0 {
         return Err(PricingError::EmptyInput(
             "scenario vectors must be non-empty",
         ));
     }
     for line in lines {
+        let line = line.as_ref();
         if line.len() != n {
             return Err(PricingError::DimensionMismatch(
                 "all lines must have the same number of scenarios",
@@ -460,11 +455,13 @@ fn check_signed_liabilities(
     result: &MyersReadAllocationResult,
 ) -> Result<(), PricingError> {
     let totals = portfolio_totals(lines);
-    let tail: Vec<_> = totals
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &v)| (v > result.portfolio_assets).then_some(i))
-        .collect();
+    if result.line_liabilities.len() != lines.len()
+        || result.conditional_tail_losses.len() != lines.len()
+    {
+        return Err(PricingError::DimensionMismatch(
+            "Myers-Read result must include every line",
+        ));
+    }
     let check = |actual: f64, values: &[f64]| {
         let expected = actuarial_core::distribution::mean(values).map_err(allocation_error)?;
         if (actual - expected).abs() > 1e-10 * actual.abs().max(expected.abs()) {
@@ -475,12 +472,20 @@ fn check_signed_liabilities(
         Ok(())
     };
     check(result.portfolio_liability, &totals)?;
-    let mut conditional = Vec::with_capacity(tail.len());
-    for (i, line) in lines.iter().enumerate() {
-        check(result.line_liabilities[i], line)?;
+    let mut conditional = Vec::new();
+    let estimates = result
+        .line_liabilities
+        .iter()
+        .zip(&result.conditional_tail_losses);
+    for (&line, (&liability, &tail_loss)) in lines.iter().zip(estimates) {
+        check(liability, line)?;
         conditional.clear();
-        conditional.extend(tail.iter().map(|&k| line[k]));
-        check(result.conditional_tail_losses[i], &conditional)?;
+        conditional.extend(
+            line.iter()
+                .zip(&totals)
+                .filter_map(|(&x, &total)| (total > result.portfolio_assets).then_some(x)),
+        );
+        check(tail_loss, &conditional)?;
     }
     Ok(())
 }

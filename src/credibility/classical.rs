@@ -1,6 +1,7 @@
 //! Classical (limited-fluctuation) credibility standards (Longley-Cook 1962 / CAS Exam 5).
 
 use crate::error::PricingError;
+use crate::validate::require_non_negative;
 use serde::{Deserialize, Serialize};
 
 fn validate_z_and_tolerance(z_score: f64, tolerance: f64) -> Result<f64, PricingError> {
@@ -18,11 +19,10 @@ fn validate_z_and_tolerance(z_score: f64, tolerance: f64) -> Result<f64, Pricing
 }
 
 fn validate_cv(cv_severity: f64) -> Result<f64, PricingError> {
-    if !cv_severity.is_finite() || !(cv_severity >= 0.0) {
-        return Err(PricingError::InvalidParameter(
-            "severity coefficient of variation must be finite and non-negative",
-        ));
-    }
+    require_non_negative(
+        cv_severity,
+        "severity coefficient of variation must be finite and non-negative",
+    )?;
     Ok(cv_severity)
 }
 

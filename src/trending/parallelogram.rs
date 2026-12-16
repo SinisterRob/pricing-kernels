@@ -3,6 +3,7 @@
 //! (Kallop 1975 / Werner & Modlin *Basic Ratemaking*, Ch. 5).
 
 use crate::error::PricingError;
+use crate::validate::{require_finite, require_positive};
 use serde::{Deserialize, Serialize};
 
 /// Historic rate change event.
@@ -18,11 +19,7 @@ fn validate_and_sort_changes(
     experience_year: f64,
     rate_changes: &[RateChange],
 ) -> Result<Vec<RateChange>, PricingError> {
-    if !experience_year.is_finite() {
-        return Err(PricingError::InvalidParameter(
-            "experience_year must be finite",
-        ));
-    }
+    require_finite(experience_year, "experience_year must be finite")?;
     let mut sorted = Vec::with_capacity(rate_changes.len());
     for &chg in rate_changes {
         if !chg.effective_date.is_finite() || !chg.rate_factor.is_finite() {
@@ -81,11 +78,7 @@ fn compute_on_level_from_area_fn<F>(
 where
     F: Fn(f64, f64) -> f64,
 {
-    if !experience_year.is_finite() {
-        return Err(PricingError::InvalidParameter(
-            "experience_year must be finite",
-        ));
-    }
+    require_finite(experience_year, "experience_year must be finite")?;
     if rate_changes.is_empty() {
         return Ok(1.0);
     }
@@ -180,11 +173,10 @@ pub fn parallelogram_on_level_factor_with_term(
     policy_term_years: f64,
     rate_changes: &[RateChange],
 ) -> Result<f64, PricingError> {
-    if !policy_term_years.is_finite() || !(policy_term_years > 0.0) {
-        return Err(PricingError::NonPositiveValue(
-            "policy_term_years must be finite and positive",
-        ));
-    }
+    require_positive(
+        policy_term_years,
+        "policy_term_years must be finite and positive",
+    )?;
     compute_on_level_from_area_fn(experience_year, rate_changes, |y, d| {
         cy_earned_area_after_with_term(y, policy_term_years, d)
     })

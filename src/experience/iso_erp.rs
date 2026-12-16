@@ -2,6 +2,7 @@
 //! (CAS Exam 8).
 
 use crate::error::PricingError;
+use crate::validate::require_non_negative;
 use serde::{Deserialize, Serialize};
 
 /// Parameters for an ISO Commercial Lines Experience Rating Plan (CGL / Commercial Auto).
@@ -69,11 +70,7 @@ pub fn calculate_iso_experience_mod(
 
     let mut actual_ratable_loss = 0.0;
     for &loss in claim_losses {
-        if !loss.is_finite() || !(loss >= 0.0) {
-            return Err(PricingError::InvalidParameter(
-                "claim losses must be finite and non-negative",
-            ));
-        }
+        require_non_negative(loss, "claim losses must be finite and non-negative")?;
         actual_ratable_loss += loss.min(spec.max_single_limit);
     }
 

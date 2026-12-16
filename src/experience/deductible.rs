@@ -4,6 +4,7 @@
 use super::table_m::TableMEngine;
 use crate::error::PricingError;
 use crate::layers::SeverityDistribution;
+use crate::validate::require_non_negative;
 use serde::{Deserialize, Serialize};
 
 /// Contractual treatment of Allocated Loss Adjustment Expense (ALAE) under a large deductible.
@@ -132,11 +133,10 @@ pub fn price_large_deductible(
     let aggregate_cap_charge = match spec.aggregate_cap_entry_ratio {
         None => 0.0,
         Some(r_agg) => {
-            if !r_agg.is_finite() || !(r_agg >= 0.0) {
-                return Err(PricingError::InvalidParameter(
-                    "aggregate_cap_entry_ratio must be finite and non-negative",
-                ));
-            }
+            require_non_negative(
+                r_agg,
+                "aggregate_cap_entry_ratio must be finite and non-negative",
+            )?;
             let Some(tm) = retained_table_m else {
                 return Err(PricingError::InvalidParameter(
                     "retained_table_m is required when aggregate_cap_entry_ratio is set",

@@ -5,11 +5,11 @@
 //! and class codes.
 
 use crate::error::PricingError;
-use crate::linalg::cholesky_solve;
 use crate::special::{digamma, ln_gamma};
 use crate::validate::{
     require_finite, require_non_negative, require_positive, require_unit_interval,
 };
+use actuarial_core::linalg::cholesky_solve;
 use serde::{Deserialize, Serialize};
 
 /// Overflow-safe bound on the linear predictor `|η|` (`exp(709.78)` is the `f64` limit).
@@ -30,8 +30,6 @@ const ZTP_SERIES_THRESHOLD: f64 = 1e-4;
 const IRLS_WEIGHT_FLOOR: f64 = 1e-12;
 /// Floor on the initial mean `ȳ` used to set the intercept start `ln(ȳ)`.
 const MEAN_INIT_FLOOR: f64 = 1e-4;
-/// Probability clamp for ZIP E-step structural-zero probabilities and M-step weights.
-const ZIP_PROB_EPS: f64 = 1e-9;
 /// EM convergence threshold on the largest change in ZIP posterior structural-zero probabilities.
 const ZIP_EM_TOL: f64 = 1e-6;
 /// GLMM joint-mode Newton stop: Newton decrement `½ Δθᵀ∇h` (nats).
@@ -243,13 +241,13 @@ impl RegularizedGlmResult {
                 "feature_names length must match number of slope coefficients",
             ));
         }
+        let mut names = feature_names.unwrap_or_default().iter().copied();
         let mut out = Vec::with_capacity(self.coefficients.len() + 1);
         out.push(("intercept".to_owned(), self.intercept.exp()));
         for (j, &b) in self.coefficients.iter().enumerate() {
-            let name = match feature_names {
-                Some(names) => names[j].to_owned(),
-                None => format!("x{}", j + 1),
-            };
+            let name = names
+                .next()
+                .map_or_else(|| format!("x{}", j + 1), str::to_owned);
             out.push((name, b.exp()));
         }
         Ok(out)
@@ -757,7 +755,7 @@ pub struct ZeroModifiedPoissonResult {
     pub fitted_means: Vec<f64>,
     /// EM iterations executed (`1` for Hurdle).
     pub iterations: usize,
-    /// `true` iff every inner GLM fit converged and (ZIP) the EM loop met its tolerance.
+    /// `true` iff both final GLM fits converged and (ZIP) the EM loop met its tolerance.
     pub converged: bool,
 }
 
@@ -849,12 +847,16 @@ pub fn fit_hurdle_poisson(
     let mut pos_y = Vec::new();
     let mut pos_w = Vec::new();
     let mut pos_o = Vec::new();
-    for i in 0..n {
-        if y[i] > 0.0 {
-            pos_x.extend_from_slice(&x[i * p..(i + 1) * p]);
-            pos_y.push(y[i]);
-            pos_w.push(weights.map_or(1.0, |w| w[i]));
-            pos_o.push(offsets.map_or(0.0, |o| o[i]));
+    let mut ws = weights.unwrap_or_default().iter().copied();
+    let mut os = offsets.unwrap_or_default().iter().copied();
+    for (row, &count) in x.chunks_exact(p).zip(y) {
+        let w = ws.next().unwrap_or(1.0);
+        let offset = os.next().unwrap_or(0.0);
+        if count > 0.0 {
+            pos_x.extend_from_slice(row);
+            pos_y.push(count);
+            pos_w.push(w);
+            pos_o.push(offset);
         }
     }
     if pos_y.is_empty() {
@@ -899,8 +901,8 @@ pub fn fit_hurdle_poisson(
 /// Fit a Zero-Inflated Poisson (ZIP) model via Expectation-Maximization (EM).
 ///
 /// The EM loop stops once the largest change in posterior structural-zero probabilities
-/// falls below `1e-6`; `converged` reports whether that happened within `max_em_iter`
-/// and all final inner fits converged.
+/// on positive-weight rows falls below `1e-6`. `converged` reports whether that happened
+/// within `max_em_iter` and both final inner fits converged.
 #[allow(clippy::too_many_arguments)]
 pub fn fit_zero_inflated_poisson(
     x: &[f64],
@@ -917,9 +919,12 @@ pub fn fit_zero_inflated_poisson(
     if max_em_iter == 0 {
         return Err(PricingError::InvalidParameter("max_em_iter must be >= 1"));
     }
-    let base_w: Vec<f64> = match weights {
-        Some(w) => w.to_vec(),
-        None => vec![1.0; n],
+    let unit_weights;
+    let base_w = if let Some(w) = weights {
+        w
+    } else {
+        unit_weights = vec![1.0; n];
+        &unit_weights
     };
     let zero_opts = RegularizedGlmOptions {
         family: RegularizedGlmFamily::BinomialLogit,
@@ -934,37 +939,43 @@ pub fn fit_zero_inflated_poisson(
         ..RegularizedGlmOptions::default()
     };
 
-    // Initialize posterior structural-zero probabilities gamma_i.
+    // Both initial fits must use the same posterior allocation. Otherwise
+    // the first E-step can appear stationary before the count fit is updated.
     let mut gamma: Vec<f64> = y
         .iter()
         .map(|&v| if v == 0.0 { 0.5 } else { 0.0 })
         .collect();
-    let mut zero_part = fit_regularized_glm(x, n, p, &gamma, Some(&base_w), None, zero_opts)?;
-    let mut count_part = fit_regularized_glm(x, n, p, y, Some(&base_w), offsets, count_opts)?;
+    let mut count_w: Vec<_> = base_w
+        .iter()
+        .zip(&gamma)
+        .map(|(w, g)| w * (1.0 - g))
+        .collect();
+    let mut zero_part = fit_regularized_glm(x, n, p, &gamma, Some(base_w), None, zero_opts)?;
+    let mut count_part = fit_regularized_glm(x, n, p, y, Some(&count_w), offsets, count_opts)?;
 
     let mut iterations = 0usize;
     let mut em_converged = false;
     for iter in 0..max_em_iter {
         iterations = iter + 1;
         let mut max_diff = 0.0_f64;
-        for i in 0..n {
-            let new_g = if y[i] == 0.0 {
-                let pi_i = zero_part.fitted_means[i].clamp(ZIP_PROB_EPS, 1.0 - ZIP_PROB_EPS);
-                let p0 = (-count_part.fitted_means[i]).exp();
-                pi_i / (pi_i + (1.0 - pi_i) * p0).max(1e-300)
-            } else {
-                0.0
-            };
-            max_diff = max_diff.max((new_g - gamma[i]).abs());
-            gamma[i] = new_g;
+        let means = zero_part.fitted_means.iter().zip(&count_part.fitted_means);
+        let allocation = gamma.iter_mut().zip(&mut count_w);
+        for (((&yi, &w), (&pi, &rate)), (g, cw)) in y.iter().zip(base_w).zip(means).zip(allocation)
+        {
+            if yi > 0.0 || w == 0.0 {
+                continue;
+            }
+            // Compute both shares directly. A floor on the count share
+            // would give high-exposure structural zeros artificial weight.
+            let poisson_zero = (1.0 - pi) * (-rate).exp();
+            let total = pi + poisson_zero;
+            let new_g = pi / total;
+            max_diff = max_diff.max((new_g - *g).abs());
+            *g = new_g;
+            *cw = w * (poisson_zero / total);
         }
 
-        zero_part = fit_regularized_glm(x, n, p, &gamma, Some(&base_w), None, zero_opts)?;
-        let count_w: Vec<f64> = base_w
-            .iter()
-            .zip(gamma.iter())
-            .map(|(&w, &g)| w * (1.0 - g).max(ZIP_PROB_EPS))
-            .collect();
+        zero_part = fit_regularized_glm(x, n, p, &gamma, Some(base_w), None, zero_opts)?;
         count_part = fit_regularized_glm(x, n, p, y, Some(&count_w), offsets, count_opts)?;
 
         if max_diff < ZIP_EM_TOL {
@@ -973,8 +984,11 @@ pub fn fit_zero_inflated_poisson(
         }
     }
 
-    let fitted_means: Vec<f64> = (0..n)
-        .map(|i| (1.0 - zero_part.fitted_means[i]) * count_part.fitted_means[i])
+    let fitted_means: Vec<f64> = zero_part
+        .fitted_means
+        .iter()
+        .zip(&count_part.fitted_means)
+        .map(|(&pi, &rate)| (1.0 - pi) * rate)
         .collect();
     let converged = em_converged && zero_part.converged && count_part.converged;
 

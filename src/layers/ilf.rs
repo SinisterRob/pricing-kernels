@@ -4,6 +4,7 @@
 
 use crate::error::PricingError;
 use crate::special::{gamma_p, gamma_q, ln_gamma, log_normal_survival, normal_cdf_exact};
+use crate::validate::{require_finite, require_positive};
 use actuarial_core::severity::SeverityDistribution as CoreSeverity;
 use serde::{Deserialize, Serialize};
 
@@ -104,11 +105,7 @@ pub(crate) fn ilf_from_lev<F>(limit: f64, basic_limit: f64, lev: F) -> Result<f6
 where
     F: Fn(f64) -> Result<f64, PricingError>,
 {
-    if !basic_limit.is_finite() || !(basic_limit > 0.0) {
-        return Err(PricingError::NonPositiveValue(
-            "base limit must be finite and positive",
-        ));
-    }
+    require_positive(basic_limit, "base limit must be finite and positive")?;
     let lev_limit = lev(limit)?;
     let lev_base = lev(basic_limit)?;
     if !(lev_base > 0.0) {
@@ -307,9 +304,7 @@ impl SeverityDistribution {
     /// Survival function `S(x) = P(X > x)`.
     pub fn survival(&self, x: f64) -> Result<f64, PricingError> {
         self.validate()?;
-        if !x.is_finite() {
-            return Err(PricingError::InvalidParameter("x must be finite"));
-        }
+        require_finite(x, "x must be finite")?;
         if x <= 0.0 {
             return Ok(1.0);
         }
@@ -424,9 +419,7 @@ impl SeverityDistribution {
     /// Limited Expected Value `E[X ∧ L] = integral_0^L S(x) dx`.
     pub fn limited_expected_value(&self, limit: f64) -> Result<f64, PricingError> {
         self.validate()?;
-        if !limit.is_finite() {
-            return Err(PricingError::InvalidParameter("limit must be finite"));
-        }
+        require_finite(limit, "limit must be finite")?;
         if !(limit >= 0.0) {
             return Err(PricingError::NonPositiveValue("limit cannot be negative"));
         }
@@ -594,7 +587,12 @@ impl SeverityDistribution {
 
     // Integrate survival directly to retain small tail losses. None means an
     // unlimited layer. Pricing validates its own parameters before conversion.
-    fn tail_loss(&self, a: f64, limit: Option<f64>) -> Result<f64, PricingError> {
+    fn tail_loss(
+        &self,
+        a: f64,
+        limit: Option<f64>,
+        cached_weight: &mut Option<f64>,
+    ) -> Result<f64, PricingError> {
         let integrate = |dist: CoreSeverity| match limit {
             Some(l) => dist.layer_expected_loss(a, l),
             None => dist.excess_expected_value(a),
@@ -611,13 +609,14 @@ impl SeverityDistribution {
                 // about two decimal digits. Resolve thin layers in local units.
                 if let Some(width) = limit {
                     if width < a * 1e-5 {
-                        return super::quadrature::integrate_finite(
+                        return actuarial_core::quadrature::integrate_finite(
                             |t| gamma_q(shape, (a + t) / scale),
                             0.0,
                             width,
                             &[],
                             0.0,
-                        );
+                        )
+                        .map_err(Into::into);
                     }
                     if a < shape * scale {
                         if let Some(loss) = self.resolved_layer(a, width) {
@@ -661,7 +660,10 @@ impl SeverityDistribution {
                 splice,
                 tail_alpha,
             } => {
-                let tail_weight = || splice_weights(shape, scale, splice, tail_alpha).1;
+                let mut tail_weight = || {
+                    *cached_weight
+                        .get_or_insert_with(|| splice_weights(shape, scale, splice, tail_alpha).1)
+                };
                 let pareto = CoreSeverity::single_parameter_pareto(tail_alpha, splice);
                 if a >= splice {
                     tail_weight() * integrate(pareto)?
@@ -673,7 +675,7 @@ impl SeverityDistribution {
                     } else {
                         // Integrating in offsets retains the requested width even
                         // when a + width rounds back to a.
-                        super::quadrature::integrate_finite(
+                        actuarial_core::quadrature::integrate_finite(
                             |t| self.survival(a + t).unwrap_or(f64::NAN),
                             0.0,
                             width,
@@ -701,13 +703,11 @@ impl SeverityDistribution {
         let mean = self.unbounded_mean()?.filter(|m| m.is_finite()).ok_or(
             PricingError::InvalidParameter("excess ratio requires a finite unbounded mean"),
         )?;
-        if !retention.is_finite() {
-            return Err(PricingError::InvalidParameter("limit must be finite"));
-        }
+        require_finite(retention, "limit must be finite")?;
         if retention < 0.0 {
             return Err(PricingError::NonPositiveValue("limit cannot be negative"));
         }
-        let ratio = self.tail_loss(retention, None)? / mean;
+        let ratio = self.tail_loss(retention, None, &mut None)? / mean;
         if !ratio.is_finite() {
             return Err(PricingError::OutOfBounds("excess ratio became non-finite"));
         }
@@ -770,10 +770,18 @@ impl CommercialLayer {
     ) -> Result<f64, PricingError> {
         self.validate()?;
         severity.validate()?;
+        self.validated_loss(severity, &mut None)
+    }
+
+    fn validated_loss(
+        &self,
+        severity: &SeverityDistribution,
+        tail_weight: &mut Option<f64>,
+    ) -> Result<f64, PricingError> {
         let loss = if self.attachment == 0.0 {
             severity.limited_expected_value(self.limit)?
         } else {
-            severity.tail_loss(self.attachment, Some(self.limit))?
+            severity.tail_loss(self.attachment, Some(self.limit), tail_weight)?
         };
         Ok(self.participation * loss)
     }
@@ -785,6 +793,11 @@ impl CommercialLayer {
         if !gross_loss.is_finite() || self.validate().is_err() {
             return f64::NAN;
         }
+        self.validated_payout(gross_loss)
+    }
+
+    #[inline]
+    pub(super) fn validated_payout(&self, gross_loss: f64) -> f64 {
         if gross_loss <= self.attachment {
             0.0
         } else {
@@ -854,11 +867,7 @@ impl LayerTower {
         &self,
         severity: &SeverityDistribution,
     ) -> Result<Vec<f64>, PricingError> {
-        let mut out = Vec::with_capacity(self.layers.len());
-        for layer in &self.layers {
-            out.push(layer.layer_expected_loss(severity)?);
-        }
-        Ok(out)
+        self.losses(severity)?.collect()
     }
 
     /// Evaluate total expected loss across all layers in the tower.
@@ -866,11 +875,22 @@ impl LayerTower {
         &self,
         severity: &SeverityDistribution,
     ) -> Result<f64, PricingError> {
-        let mut total = 0.0;
-        for layer in &self.layers {
-            total += layer.layer_expected_loss(severity)?;
-        }
-        Ok(total)
+        self.losses(severity)?
+            .try_fold(0.0, |total, loss| Ok(total + loss?))
+    }
+
+    // All layers were validated at construction. Share only the invariant
+    // splice mass, leaving each layer's cancellation and convergence checks intact.
+    fn losses<'a>(
+        &'a self,
+        severity: &'a SeverityDistribution,
+    ) -> Result<impl Iterator<Item = Result<f64, PricingError>> + 'a, PricingError> {
+        severity.validate()?;
+        let mut tail_weight = None;
+        Ok(self
+            .layers
+            .iter()
+            .map(move |l| l.validated_loss(severity, &mut tail_weight)))
     }
 
     /// Evaluate total tower payout for a single gross occurrence loss `X`.

@@ -1,0 +1,13 @@
+kind	caller	native_default	native_all	windows	wasm
+ffi-no-direct-catch	pk_claim_amounts_ptr	0	0	0	1
+ffi-no-direct-catch	pk_claim_med_only_ptr	0	0	0	1
+ffi-no-direct-catch	pk_classical_credibility	0	0	0	1
+ffi-no-direct-catch	pk_ilf_gamma	0	0	0	1
+ffi-no-direct-catch	pk_ilf_lognormal	0	0	0	1
+ffi-no-direct-catch	pk_ilf_lomax	0	0	0	1
+ffi-no-direct-catch	pk_ilf_spliced_gamma_pareto	0	0	0	1
+ffi-no-direct-catch	pk_max_claims	0	0	0	1
+ffi-no-direct-catch	pk_mbbefd_layer_factor	0	0	0	1
+ffi-no-direct-catch	pk_mbbefd_swiss_re_g	0	0	0	1
+ffi-no-direct-catch	pk_ncci_experience_mod	0	0	0	1
+ffi-no-direct-catch	pk_parallelogram_olf	0	0	0	1

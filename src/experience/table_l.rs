@@ -6,10 +6,11 @@
 
 use super::retrospective::{RetroPlanResult, RetroPlanSpec, solve_balanced_retro_plan_with};
 use super::table_m::{
-    PROBABILITY_SUM_TOL, TABLE_IDENTITY_TOL, excess_and_shortfall, sort_and_merge,
+    EntryDistribution, PROBABILITY_SUM_TOL, Payoff, TABLE_IDENTITY_TOL, interpolate,
 };
 use crate::error::{PricingError, SolverOptions};
 use crate::underwriting_risk::AggregateLossDistribution;
+use crate::validate::require_positive;
 use serde::{Deserialize, Serialize};
 
 /// Discrete Table L aggregate distribution row for per-occurrence limited losses.
@@ -138,70 +139,32 @@ impl TableLEngine {
         limited_entry_ratios: &[f64],
         probabilities: &[f64],
     ) -> Result<Self, PricingError> {
-        if limited_entry_ratios.len() != probabilities.len() || limited_entry_ratios.is_empty() {
-            return Err(PricingError::DimensionMismatch(
-                "limited_entry_ratios and probabilities must have matching non-empty length",
-            ));
-        }
+        Self::from_distribution(EntryDistribution::from_pdf(
+            limited_entry_ratios,
+            probabilities,
+            "limited_entry_ratios and probabilities must have matching non-empty length",
+        )?)
+    }
 
-        let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(limited_entry_ratios.len());
-        let mut sum_p = 0.0;
-        let mut mean_y_star = 0.0;
-
-        for (&y, &p) in limited_entry_ratios.iter().zip(probabilities.iter()) {
-            if !y.is_finite() || !p.is_finite() {
-                return Err(PricingError::InvalidParameter(
-                    "entry ratios and probabilities must be finite",
-                ));
-            }
-            if !(y >= 0.0) || !(p >= 0.0) {
-                return Err(PricingError::InvalidParameter(
-                    "entry ratios and probabilities must be non-negative",
-                ));
-            }
-            sum_p += p;
-            mean_y_star += y * p;
-            pairs.push((y, p));
-        }
-
-        if !sum_p.is_finite() || (sum_p - 1.0).abs() > PROBABILITY_SUM_TOL {
-            return Err(PricingError::InvalidParameter(
-                "probabilities must sum to 1.0",
-            ));
-        }
-        // Renormalize so that sum p = 1 exactly; otherwise phi*(0) = E[Y*] + k != 1.
-        let mean_y_star = mean_y_star / sum_p;
-        if !mean_y_star.is_finite()
-            || !(mean_y_star > 0.0)
-            || mean_y_star > 1.0 + PROBABILITY_SUM_TOL
-        {
+    fn from_distribution(pdf: EntryDistribution) -> Result<Self, PricingError> {
+        let mean = pdf.mean;
+        if !(mean > 0.0 && mean <= 1.0 + PROBABILITY_SUM_TOL) {
             return Err(PricingError::InvalidParameter(
                 "mean limited entry ratio E[Y*] must lie in (0, 1]",
             ));
         }
-        // E[Y*] slightly above 1 is rounding noise: rescale so E[Y*] = 1 (k = 0), matching
-        // Table M; otherwise phi*(0) = E[Y*] + k would exceed 1 and from_rows would reject.
-        let y_scale = if mean_y_star > 1.0 { mean_y_star } else { 1.0 };
-        for pair in &mut pairs {
-            pair.0 /= y_scale;
-            pair.1 /= sum_p;
-        }
-
-        let k = (1.0 - mean_y_star).max(0.0);
-
-        let merged = sort_and_merge(pairs);
-        // E[(Y* - r)+] and E[(r - Y*)+] via cancellation-free recurrences; psi* = E[(r - Y*)+].
-        let rows: Vec<TableLRow> = merged
-            .iter()
-            .zip(excess_and_shortfall(&merged))
-            .map(|(&(r, _), (agg_excess, savings))| TableLRow {
-                entry_ratio: r,
-                charge: agg_excess + k,
-                aggregate_excess_charge: agg_excess,
-                savings,
+        let k = (1.0 - mean).max(0.0);
+        // Rescale only a small excess above one, keeping the limited mean otherwise.
+        let rows = pdf
+            .rows(mean.max(1.0))
+            .into_iter()
+            .map(|row| TableLRow {
+                entry_ratio: row.entry_ratio,
+                charge: row.charge + k,
+                aggregate_excess_charge: row.charge,
+                savings: row.savings,
             })
             .collect();
-
         Self::from_rows(k, rows)
     }
 
@@ -215,91 +178,41 @@ impl TableLEngine {
         limited_agg: &AggregateLossDistribution,
         unlimited_expected_loss: f64,
     ) -> Result<Self, PricingError> {
-        if !unlimited_expected_loss.is_finite() || !(unlimited_expected_loss > 0.0) {
-            return Err(PricingError::NonPositiveValue(
-                "unlimited_expected_loss must be finite and positive",
-            ));
-        }
-        let mut ratios = Vec::with_capacity(limited_agg.pmf().len());
-        let mut probs = Vec::with_capacity(limited_agg.pmf().len());
-        let mut total_p = 0.0;
-        for (k, &p) in limited_agg.pmf().iter().enumerate() {
-            if !p.is_finite() || p < 0.0 {
-                return Err(PricingError::InvalidParameter(
-                    "aggregate pmf probabilities must be finite and non-negative",
-                ));
-            }
-            if p > 0.0 {
-                ratios.push((k as f64) * limited_agg.step() / unlimited_expected_loss);
-                probs.push(p);
-                total_p += p;
-            }
-        }
-        if !(total_p > 0.0) {
-            return Err(PricingError::EmptyInput(
-                "limited aggregate distribution has no positive probability mass",
-            ));
-        }
-        if (total_p - 1.0).abs() > 1e-3 {
-            return Err(PricingError::InvalidParameter(
-                "limited aggregate distribution tail truncation exceeds 1e-3; increase grid size",
-            ));
-        }
-        for p in &mut probs {
-            *p /= total_p;
-        }
-        Self::from_limited_discrete_pdf(&ratios, &probs)
+        require_positive(
+            unlimited_expected_loss,
+            "unlimited_expected_loss must be finite and positive",
+        )?;
+        Self::from_distribution(EntryDistribution::from_aggregate(
+            limited_agg,
+            Some(unlimited_expected_loss),
+        )?)
     }
 
     /// Evaluates the Table L total insurance charge `phi*(r) = E[max(0, Y* - r)] + k`
     /// at any entry ratio `r >= 0`.
     pub fn charge_at(&self, r: f64) -> f64 {
-        if !r.is_finite() {
-            return f64::NAN;
-        }
-        if self.rows.is_empty() {
-            return self.loss_elimination_ratio;
-        }
-        if r <= 0.0 {
-            return self.rows[0].charge + self.rows[0].entry_ratio;
-        }
-        if r <= self.rows[0].entry_ratio {
-            return self.rows[0].charge + (self.rows[0].entry_ratio - r);
-        }
-        let last = &self.rows[self.rows.len() - 1];
-        if r >= last.entry_ratio {
-            return self.loss_elimination_ratio;
-        }
-
-        let pos = match self
-            .rows
-            .binary_search_by(|row| row.entry_ratio.total_cmp(&r))
-        {
-            Ok(idx) => return self.rows[idx].charge,
-            Err(idx) => idx,
-        };
-
-        let r0 = &self.rows[pos - 1];
-        let r1 = &self.rows[pos];
-        let t = (r - r0.entry_ratio) / (r1.entry_ratio - r0.entry_ratio);
-        (1.0 - t) * r0.charge + t * r1.charge
+        interpolate(
+            &self.rows,
+            r,
+            Payoff::Charge {
+                floor: self.loss_elimination_ratio,
+            },
+            |row| (row.entry_ratio, row.charge),
+        )
     }
 
-    /// Evaluates the aggregate-only excess charge `E[max(0, Y* - r)] = phi*(r) - k`.
+    /// Evaluates the aggregate-only excess charge `E[max(0, Y* - r)]` directly.
     pub fn aggregate_excess_charge_at(&self, r: f64) -> f64 {
-        let c = self.charge_at(r);
-        if c.is_nan() {
-            return f64::NAN;
-        }
-        (c - self.loss_elimination_ratio).max(0.0)
+        interpolate(&self.rows, r, Payoff::Charge { floor: 0.0 }, |row| {
+            (row.entry_ratio, row.aggregate_excess_charge)
+        })
     }
 
-    /// Evaluates Table L insurance savings `psi*(r) = E[max(0, r - Y*)] = phi*(r) + r - 1`.
+    /// Evaluates Table L insurance savings `psi*(r) = E[max(0, r - Y*)]`.
     pub fn savings_at(&self, r: f64) -> f64 {
-        if !r.is_finite() {
-            return f64::NAN;
-        }
-        (self.charge_at(r) + r - 1.0).max(0.0)
+        interpolate(&self.rows, r, Payoff::Savings, |row| {
+            (row.entry_ratio, row.savings)
+        })
     }
 }
 

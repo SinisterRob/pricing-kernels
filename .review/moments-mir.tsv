@@ -1,0 +1,28 @@
+kind	caller	native_default	native_all	windows	wasm
+ffi-no-direct-catch	pk_claim_amounts_ptr	0	0	0	1
+ffi-no-direct-catch	pk_claim_med_only_ptr	0	0	0	1
+ffi-no-direct-catch	pk_classical_credibility	0	0	0	1
+ffi-no-direct-catch	pk_ilf_gamma	0	0	0	1
+ffi-no-direct-catch	pk_ilf_lognormal	0	0	0	1
+ffi-no-direct-catch	pk_ilf_lomax	0	0	0	1
+ffi-no-direct-catch	pk_ilf_spliced_gamma_pareto	0	0	0	1
+ffi-no-direct-catch	pk_max_claims	0	0	0	1
+ffi-no-direct-catch	pk_mbbefd_layer_factor	0	0	0	1
+ffi-no-direct-catch	pk_mbbefd_swiss_re_g	0	0	0	1
+ffi-no-direct-catch	pk_ncci_experience_mod	0	0	0	1
+ffi-no-direct-catch	pk_parallelogram_olf	0	0	0	1
+panic	"reinsurance::<impl at src/layers/reinsurance.rs:1105:1: 1105:22>::apply_to_risks"	3	3	3	3
+panic	tweedie_log_likelihood	3	3	3	3
+panic	fit_hurdle_poisson	2	2	2	2
+panic	solve_capped_rate_off_balance	2	2	2	2
+panic	check_signed_liabilities::{closure#2}	1	1	1	1
+panic	fit_hurdle_poisson::{closure#1}	1	1	1	1
+panic	fit_hurdle_poisson::{closure#2}	1	1	1	1
+panic	fit_zero_inflated_poisson	1	1	1	1
+panic	"irls_glm::<impl at src/classification/irls_glm.rs:301:1: 301:15>::relativities"	1	1	1	1
+panic	"irls_glm::<impl at src/classification/irls_glm.rs:392:1: 392:18>::try_from_rows"	1	1	1	1
+panic	portfolio_totals	1	1	1	1
+panic	portfolio_totals::{closure#0}::{closure#0}	1	1	1	1
+panic	"regularized_glm::<impl at src/classification/regularized_glm.rs:188:1: 188:26>::relativities"	1	1	1	1
+panic	solve_capped_rate_off_balance::{closure#0}	1	1	1	1
+panic	validate_lines	1	1	1	1

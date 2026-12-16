@@ -1,6 +1,7 @@
 //! Zero-allocation multiplicative rating plan scorer for real-time and batch pricing.
 
 use crate::error::PricingError;
+use crate::validate::{require_non_negative, require_positive};
 use serde::{Deserialize, Serialize};
 
 /// High-performance multi-factor scoring table for commercial rating plans.
@@ -37,20 +38,12 @@ impl MultiplicativeRater {
     /// Validate the rating plan: `base_rate` finite and `> 0`; `minimum_premium` /
     /// `maximum_premium` finite and `>= 0`; and `minimum_premium <= maximum_premium`.
     pub fn validate(&self) -> Result<(), PricingError> {
-        if !self.base_rate.is_finite() || !(self.base_rate > 0.0) {
-            return Err(PricingError::NonPositiveValue(
-                "base_rate must be finite and > 0",
-            ));
-        }
+        require_positive(self.base_rate, "base_rate must be finite and > 0")?;
         for bound in [self.minimum_premium, self.maximum_premium]
             .into_iter()
             .flatten()
         {
-            if !bound.is_finite() || !(bound >= 0.0) {
-                return Err(PricingError::InvalidParameter(
-                    "minimum/maximum premium must be finite and >= 0",
-                ));
-            }
+            require_non_negative(bound, "minimum/maximum premium must be finite and >= 0")?;
         }
         if let (Some(min_p), Some(max_p)) = (self.minimum_premium, self.maximum_premium)
             && min_p > max_p
@@ -115,11 +108,7 @@ impl MultiplicativeRater {
 
     #[inline]
     fn validate_policy(exposure: f64, factors: &[f64]) -> Result<(), PricingError> {
-        if !exposure.is_finite() || !(exposure >= 0.0) {
-            return Err(PricingError::InvalidParameter(
-                "exposure must be finite and >= 0",
-            ));
-        }
+        require_non_negative(exposure, "exposure must be finite and >= 0")?;
         if factors.iter().any(|f| !f.is_finite() || !(*f >= 0.0)) {
             return Err(PricingError::InvalidParameter(
                 "rating factors must be finite and >= 0",

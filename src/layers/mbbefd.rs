@@ -5,6 +5,7 @@
 //! Distribution Class"*, *ASTIN Bulletin*, Vol. 27(1), pp. 99–111.
 
 use crate::error::PricingError;
+use crate::validate::{require_finite, require_non_negative};
 use serde::{Deserialize, Serialize};
 
 /// Lower edge of the interval on which `b - 1` is exact (Sterbenz lemma).
@@ -117,11 +118,7 @@ impl MbbefdCurve {
     /// - `b(c) = exp(3.1 - 0.15 * (1 + c) * c)`
     /// - `g(c) = exp((0.78 + 0.12 * c) * c)`
     pub fn from_swiss_re_c(c: f64) -> Result<Self, PricingError> {
-        if !c.is_finite() || !(c >= 0.0) {
-            return Err(PricingError::InvalidParameter(
-                "Swiss Re parameter c must be finite and non-negative",
-            ));
-        }
+        require_non_negative(c, "Swiss Re parameter c must be finite and non-negative")?;
         let (b, g) = Self::swiss_re_bg(c);
         Self::try_new(b, g)
     }
@@ -160,11 +157,7 @@ impl MbbefdCurve {
     /// Values `d <= 0` return `0.0` and `d >= 1` return `1.0` (after checking finiteness).
     pub fn exposure_curve(&self, d: f64) -> Result<f64, PricingError> {
         self.validate()?;
-        if !d.is_finite() {
-            return Err(PricingError::InvalidParameter(
-                "normalized limit d must be finite",
-            ));
-        }
+        require_finite(d, "normalized limit d must be finite")?;
         if d <= 0.0 {
             return Ok(0.0);
         }
@@ -215,11 +208,7 @@ impl MbbefdCurve {
     /// total loss at `x = 1`), and `S(x) = 0.0` for `x >= 1.0`.
     pub fn survival(&self, x: f64) -> Result<f64, PricingError> {
         self.validate()?;
-        if !x.is_finite() {
-            return Err(PricingError::InvalidParameter(
-                "loss ratio x must be finite",
-            ));
-        }
+        require_finite(x, "loss ratio x must be finite")?;
         if x <= 0.0 {
             return Ok(1.0);
         }
@@ -325,11 +314,10 @@ impl MbbefdCurve {
         limit: f64,
         mpl: f64,
     ) -> Result<f64, PricingError> {
-        if !expected_ground_up_loss.is_finite() || !(expected_ground_up_loss >= 0.0) {
-            return Err(PricingError::InvalidParameter(
-                "expected_ground_up_loss must be finite and non-negative",
-            ));
-        }
+        require_non_negative(
+            expected_ground_up_loss,
+            "expected_ground_up_loss must be finite and non-negative",
+        )?;
         let factor = self.layer_exposure_factor(attachment, limit, mpl)?;
         Ok(expected_ground_up_loss * factor)
     }

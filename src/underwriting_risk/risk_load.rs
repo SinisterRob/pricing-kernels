@@ -16,6 +16,7 @@ use super::aggregate::{
 };
 use crate::error::PricingError;
 use crate::special::{normal_cdf_exact, normal_inv_cdf};
+use crate::validate::{require_finite, require_non_negative};
 use serde::{Deserialize, Serialize};
 
 /// Concave distortion operator `g: [0, 1] -> [0, 1]` with `g(0) = 0, g(1) = 1`
@@ -57,11 +58,7 @@ impl DistortionOperator {
                 }
             }
             Self::Wang { lambda } => {
-                if !lambda.is_finite() || !(lambda >= 0.0) {
-                    return Err(PricingError::InvalidParameter(
-                        "Wang distortion requires finite lambda >= 0.0",
-                    ));
-                }
+                require_non_negative(lambda, "Wang distortion requires finite lambda >= 0.0")?;
             }
             Self::DualPower { alpha } => {
                 if !alpha.is_finite() || !(alpha >= 1.0) {
@@ -84,11 +81,7 @@ impl DistortionOperator {
     /// Evaluate `g(s)` for survival probability `s in [0, 1]`.
     pub fn evaluate(self, s: f64) -> Result<f64, PricingError> {
         self.validate()?;
-        if !s.is_finite() {
-            return Err(PricingError::InvalidParameter(
-                "survival probability s must be finite",
-            ));
-        }
+        require_finite(s, "survival probability s must be finite")?;
         if s <= 0.0 {
             return Ok(0.0);
         }

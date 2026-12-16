@@ -31,9 +31,10 @@ use crate::error::{PricingError, SolverOptions};
 use crate::layers::fitting::SeverityObservation;
 use crate::layers::ilf::{SeverityDistribution, ilf_from_lev};
 use crate::layers::moments::lomax_unit_part;
-use crate::layers::quadrature::integrate_finite;
 use crate::special::{gamma_p, ln_gamma, log_gamma_q, log_normal_survival, normal_cdf_exact};
+use crate::validate::{require_finite, require_non_negative, require_positive};
 use actuarial_core::linalg::{cholesky_lower, solve_lower_into};
+use actuarial_core::quadrature::integrate_finite;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::TAU;
 
@@ -576,11 +577,7 @@ impl FittedEvtDistribution {
     /// `alpha gamma <= 1`, Weibull shape `k < 1 / 169`).
     pub fn limited_expected_value(&self, limit: f64) -> Result<f64, PricingError> {
         self.validate()?;
-        if !limit.is_finite() || !(limit >= 0.0) {
-            return Err(PricingError::InvalidParameter(
-                "limit must be finite and non-negative",
-            ));
-        }
+        require_non_negative(limit, "limit must be finite and non-negative")?;
         if limit == 0.0 {
             return Ok(0.0);
         }
@@ -675,7 +672,7 @@ impl FittedEvtDistribution {
             let ls = self.log_survival(x);
             if ls.is_finite() { ls.exp() } else { 0.0 }
         };
-        integrate_finite(surv, a, b, anchors, 0.0)
+        integrate_finite(surv, a, b, anchors, 0.0).map_err(Into::into)
     }
 
     /// Pure-loss Increased Limits Factor `ILF(L; B) = E[X ∧ L] / E[X ∧ B]`.
@@ -730,7 +727,8 @@ impl FittedEvtDistribution {
                     limit,
                     &[scale - attachment, attachment],
                     0.0,
-                );
+                )
+                .map_err(Into::into);
             }
         };
         let body_width = (threshold - attachment).clamp(0.0, limit);
@@ -1497,9 +1495,7 @@ pub fn empirical_mean_excess(losses: &[f64], threshold: f64) -> Result<f64, Pric
     let mut sum = 0.0;
     let mut count = 0usize;
     for &x in losses {
-        if !x.is_finite() {
-            return Err(PricingError::InvalidParameter("losses must be finite"));
-        }
+        require_finite(x, "losses must be finite")?;
         if x > threshold {
             sum += x - threshold;
             count += 1;
@@ -1793,11 +1789,7 @@ pub fn fit_evt_mle_with_options(
             v
         }
         EvtFamily::SplicedBodyGpd { threshold, .. } => {
-            if !threshold.is_finite() || !(threshold > 0.0) {
-                return Err(PricingError::NonPositiveValue(
-                    "splice threshold must be finite > 0",
-                ));
-            }
+            require_positive(threshold, "splice threshold must be finite > 0")?;
             observations.to_vec()
         }
         _ => observations.to_vec(),

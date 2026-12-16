@@ -203,11 +203,10 @@ pub fn calculate_rate_indication(
         ));
     }
     spec.expenses.validate()?;
-    if !spec.complement_of_credibility.is_finite() {
-        return Err(PricingError::InvalidParameter(
-            "complement_of_credibility must be finite",
-        ));
-    }
+    require_finite(
+        spec.complement_of_credibility,
+        "complement_of_credibility must be finite",
+    )?;
     if let Some(z) = spec.credibility_z
         && (!z.is_finite() || !(z >= 0.0) || !(z <= 1.0))
     {
@@ -272,11 +271,7 @@ pub fn calculate_rate_indication(
 
         let w = match p.weight {
             Some(w) => {
-                if !w.is_finite() || !(w >= 0.0) {
-                    return Err(PricingError::InvalidParameter(
-                        "period weight must be finite and non-negative",
-                    ));
-                }
+                require_non_negative(w, "period weight must be finite and non-negative")?;
                 w
             }
             None => proj_prem,
@@ -291,11 +286,10 @@ pub fn calculate_rate_indication(
         weight_sum += w;
     }
 
-    if !weight_sum.is_finite() || !(weight_sum > 0.0) {
-        return Err(PricingError::NonPositiveValue(
-            "sum of period weights must be finite and strictly positive",
-        ));
-    }
+    require_positive(
+        weight_sum,
+        "sum of period weights must be finite and strictly positive",
+    )?;
 
     let mut by_period = Vec::with_capacity(spec.periods.len());
     let mut weighted_lr = 0.0;

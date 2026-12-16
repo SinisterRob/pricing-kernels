@@ -14,7 +14,7 @@ pub mod datasets;
 pub mod error;
 pub mod experience;
 pub mod layers;
-pub(crate) mod linalg;
+mod numerics;
 pub mod prelude;
 pub(crate) mod special;
 pub mod trending;

@@ -20,9 +20,9 @@
 use crate::error::PricingError;
 use crate::layers::SeverityDistribution;
 use crate::layers::moments::{power_moment_is_finite, truncated_power_moment};
-use crate::layers::quadrature::{QUAD_REL_TOL, integrate_finite, integrate_semi_infinite};
 use crate::special::{ln_gamma, normal_cdf_exact};
 use crate::validate::{require_finite, require_non_negative, require_positive};
+use actuarial_core::quadrature::{QUAD_REL_TOL, integrate_finite, integrate_semi_infinite};
 use serde::{Deserialize, Serialize};
 
 // ===========================================================================
@@ -126,7 +126,7 @@ pub fn gauss_kronrod_integrate<F: Fn(f64) -> f64>(
     a: f64,
     b: f64,
 ) -> Result<f64, PricingError> {
-    integrate_finite(f, a, b, &[], 0.0)
+    integrate_finite(f, a, b, &[], 0.0).map_err(Into::into)
 }
 
 /// Integrate `f(x)` on `[lower, ∞)` via `x = lower + scale (1 - t) / t`, `t ∈ (0, 1]`,
@@ -142,7 +142,7 @@ pub fn gauss_kronrod_integrate_semi_infinite<F: Fn(f64) -> f64>(
     lower: f64,
     scale: f64,
 ) -> Result<f64, PricingError> {
-    integrate_semi_infinite(f, lower, scale, &[], 0.0)
+    integrate_semi_infinite(f, lower, scale, &[], 0.0).map_err(Into::into)
 }
 
 // ===========================================================================
@@ -378,6 +378,7 @@ fn truncated_moment(
     } else {
         integrate_finite(g, 0.0, y, &anchors, 0.0)
     }
+    .map_err(Into::into)
 }
 
 /// Evaluate Loss-and-ALAE Severity `LAS_τ(L)` at policy limit `L > 0` for a
@@ -703,4 +704,5 @@ pub fn alae_excess_layer_expected_loss(
         &offsets,
         0.0,
     )
+    .map_err(Into::into)
 }

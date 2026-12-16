@@ -10,7 +10,8 @@
 
 use super::tweedie::{TweedieSeries, maximize_over_dispersion, tweedie_log_likelihood};
 use crate::error::PricingError;
-use crate::linalg::{
+use crate::validate::{require_non_negative, require_positive};
+use actuarial_core::linalg::{
     QrWorkspace, weighted_least_squares_qr_ridge_cm_beta_into,
     weighted_least_squares_qr_ridge_cm_cov,
 };
@@ -77,11 +78,7 @@ impl GlmFamily {
                 }
             }
             Self::NegativeBinomial { alpha } => {
-                if !alpha.is_finite() || !(alpha > 0.0) {
-                    return Err(PricingError::NonPositiveValue(
-                        "NegativeBinomial alpha must be finite and positive",
-                    ));
-                }
+                require_positive(alpha, "NegativeBinomial alpha must be finite and positive")?;
             }
             Self::Poisson
             | Self::QuasiPoisson
@@ -309,6 +306,11 @@ impl GlmResult {
         feature_names: Option<&[&str]>,
     ) -> Result<Vec<RelativityRow>, PricingError> {
         const Z_95: f64 = 1.959_963_984_540_054;
+        if self.standard_errors.len() != self.coefficients.len() {
+            return Err(PricingError::DimensionMismatch(
+                "standard errors must match the GLM coefficients",
+            ));
+        }
         if let Some(names) = feature_names
             && names.len() != self.coefficients.len()
         {
@@ -316,6 +318,7 @@ impl GlmResult {
                 "feature_names length must match number of GLM coefficients",
             ));
         }
+        let mut names = feature_names.unwrap_or_default().iter().copied();
         let mut rows = Vec::with_capacity(self.coefficients.len());
         for (j, (&beta, &se)) in self
             .coefficients
@@ -323,8 +326,8 @@ impl GlmResult {
             .zip(self.standard_errors.iter())
             .enumerate()
         {
-            let name = match feature_names {
-                Some(names) => names[j].to_owned(),
+            let name = match names.next() {
+                Some(name) => name.to_owned(),
                 None if j == 0 => "intercept".to_owned(),
                 None => format!("x{j}"),
             };
@@ -429,14 +432,21 @@ impl DesignMatrix {
     /// Construct and validate a design matrix from rectangular row slices.
     pub fn try_from_rows<R: AsRef<[f64]>>(rows: &[R]) -> Result<Self, PricingError> {
         let n_samples = rows.len();
-        if n_samples == 0 {
-            return Err(PricingError::EmptyInput("rows must be non-empty"));
-        }
-        let n_features = rows[0].as_ref().len();
+        let first = rows
+            .first()
+            .ok_or(PricingError::EmptyInput("rows must be non-empty"))?;
+        let n_features = first.as_ref().len();
         if n_features == 0 {
             return Err(PricingError::EmptyInput("columns must be non-zero"));
         }
-        let mut data = Vec::with_capacity(n_samples * n_features);
+        let len = n_samples
+            .checked_mul(n_features)
+            .ok_or(PricingError::DimensionMismatch(
+                "n_samples * n_features overflowed",
+            ))?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(len)
+            .map_err(|_| PricingError::OutOfBounds("design matrix exceeds available capacity"))?;
         for row in rows {
             let slice = row.as_ref();
             if slice.len() != n_features {
@@ -774,11 +784,10 @@ fn fit_glm_irls_impl(
             "tolerance must be finite and positive",
         ));
     }
-    if !options.ridge_lambda.is_finite() || !(options.ridge_lambda >= 0.0) {
-        return Err(PricingError::InvalidParameter(
-            "ridge_lambda must be finite and non-negative",
-        ));
-    }
+    require_non_negative(
+        options.ridge_lambda,
+        "ridge_lambda must be finite and non-negative",
+    )?;
     if options.ridge_lambda == 0.0 && n_samples < n_features {
         return Err(PricingError::DimensionMismatch(
             "number of samples must be >= features for unpenalized GLM",

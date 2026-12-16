@@ -387,6 +387,64 @@ fn bench_underwriting_risk(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_portfolio(c: &mut Criterion) {
+    let mut group = c.benchmark_group("portfolio");
+    let experience = TreatyExperience::try_new(
+        (2015..2025)
+            .map(|year| HistoricalTreatyYear {
+                year,
+                subject_premium: 100_000_000.0,
+                on_level_factor: 1.05,
+                exposure_trend_factor: 1.02,
+            })
+            .collect(),
+        (0..10_000)
+            .map(|i| HistoricalTreatyClaim {
+                year: 2015 + i % 10,
+                incurred: 25_000.0 / (1.0 - f64::from(i * 7919 % 10_000) / 10_000.0).sqrt(),
+                severity_trend_factor: 1.1,
+                development_factor: 1.2,
+            })
+            .collect(),
+    )
+    .unwrap();
+    for count in [1, 16, 64] {
+        let tower = LayerTower::try_new(
+            (0..count)
+                .map(|i| CommercialLayer::try_new(f64::from(i) * 25_000.0, 25_000.0, 0.8).unwrap())
+                .collect(),
+        )
+        .unwrap();
+        group.bench_function(format!("burning_cost_{count}"), |b| {
+            b.iter(|| experience.burning_cost_tower(black_box(&tower)).unwrap());
+        });
+    }
+    let ylt = YearLossTable::try_new(
+        100_000,
+        (0..100_000)
+            .map(|year| YltEvent {
+                year,
+                event_id: 1,
+                loss: f64::from(year * 7919 % 100_000),
+            })
+            .collect(),
+    )
+    .unwrap();
+    group.bench_function("aep_pml_100k", |b| {
+        b.iter(|| ylt.aep_pml(black_box(100.0)).unwrap());
+    });
+    group.bench_function("poisson_loss_to_retro_table", |b| {
+        b.iter(|| {
+            let freq = FrequencyDistribution::Poisson {
+                lambda: black_box(1000.0),
+            };
+            let losses = panjer_recursion(freq, &[0.0, 1.0], 100.0, 2048).unwrap();
+            TableMEngine::from_aggregate(&losses).unwrap()
+        });
+    });
+    group.finish();
+}
+
 fn bench_numerical(c: &mut Criterion) {
     let mut group = c.benchmark_group("numerical");
     let tower = LayerTower::try_new(
@@ -434,6 +492,7 @@ criterion_group!(
     bench_experience_and_retro,
     bench_layers_and_reinsurance,
     bench_underwriting_risk,
-    bench_numerical
+    bench_numerical,
+    bench_portfolio
 );
 criterion_main!(benches);

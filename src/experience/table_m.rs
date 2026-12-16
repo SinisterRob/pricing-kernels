@@ -2,6 +2,7 @@
 
 use crate::error::PricingError;
 use crate::underwriting_risk::AggregateLossDistribution;
+use crate::validate::require_positive;
 use serde::{Deserialize, Serialize};
 
 /// Maximum relative deviation of the input mean entry ratio from `1.0` accepted by
@@ -20,49 +21,178 @@ pub const TABLE_IDENTITY_TOL: f64 = 1e-9;
 /// Entry ratios closer than this are merged into a single support point.
 pub(crate) const ENTRY_RATIO_MERGE_TOL: f64 = 1e-15;
 
-/// Sort ascending by entry ratio and merge (numerically) identical support points.
-pub(crate) fn sort_and_merge(mut pairs: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
-    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(pairs.len());
-    for (r, p) in pairs {
-        if let Some(last) = merged.last_mut()
-            && (last.0 - r).abs() <= ENTRY_RATIO_MERGE_TOL
-        {
-            last.1 += p;
-            continue;
-        }
-        merged.push((r, p));
-    }
-    merged
+/// Shared input to the Table M and Table L recurrences. Keep the original
+/// order until after normalization, including for repeated entry ratios.
+pub(super) struct EntryDistribution {
+    pairs: Vec<(f64, f64)>,
+    pub mean: f64,
 }
 
-/// Cancellation-free `O(N)` recurrences over a sorted, merged discrete pmf `(y_i, p_i)`:
-/// returns `(E[(Y - y_i)+], E[(y_i - Y)+])` for each support point.
-///
-/// `phi(y_i) = phi(y_{i+1}) + P(Y > y_i) (y_{i+1} - y_i)` (right to left) and
-/// `psi(y_i) = psi(y_{i-1}) + P(Y <= y_{i-1}) (y_i - y_{i-1})` (left to right).
-pub(crate) fn excess_and_shortfall(merged: &[(f64, f64)]) -> Vec<(f64, f64)> {
-    let n = merged.len();
-    let mut out = vec![(0.0, 0.0); n];
-    let mut excess = 0.0;
-    let mut tail_prob = 0.0;
-    for i in (0..n).rev() {
-        if i + 1 < n {
-            tail_prob += merged[i + 1].1;
-            excess += tail_prob * (merged[i + 1].0 - merged[i].0);
+impl EntryDistribution {
+    pub fn from_pdf(
+        ratios: &[f64],
+        probabilities: &[f64],
+        mismatch: &'static str,
+    ) -> Result<Self, PricingError> {
+        if ratios.len() != probabilities.len() || ratios.is_empty() {
+            return Err(PricingError::DimensionMismatch(mismatch));
         }
-        out[i].0 = excess;
+        Self::normalize(
+            ratios
+                .iter()
+                .copied()
+                .zip(probabilities.iter().copied())
+                .collect(),
+        )
     }
-    let mut shortfall = 0.0;
-    let mut cdf = 0.0;
-    for i in 0..n {
-        if i > 0 {
-            cdf += merged[i - 1].1;
-            shortfall += cdf * (merged[i].0 - merged[i - 1].0);
+
+    fn normalize(mut pairs: Vec<(f64, f64)>) -> Result<Self, PricingError> {
+        let mut mass = 0.0;
+        let mut mean = 0.0;
+        for &(r, p) in &pairs {
+            if !r.is_finite() || !p.is_finite() {
+                return Err(PricingError::InvalidParameter(
+                    "entry ratios and probabilities must be finite",
+                ));
+            }
+            if r < 0.0 || p < 0.0 {
+                return Err(PricingError::InvalidParameter(
+                    "entry ratios and probabilities must be non-negative",
+                ));
+            }
+            mass += p;
+            mean += r * p;
         }
-        out[i].1 = shortfall;
+        if (mass - 1.0).abs() > PROBABILITY_SUM_TOL {
+            return Err(PricingError::InvalidParameter(
+                "probabilities must sum to 1.0",
+            ));
+        }
+        for (_, p) in &mut pairs {
+            *p /= mass;
+        }
+        Ok(Self {
+            pairs,
+            mean: mean / mass,
+        })
     }
-    out
+
+    pub fn from_aggregate(
+        agg: &AggregateLossDistribution,
+        unlimited: Option<f64>,
+    ) -> Result<Self, PricingError> {
+        // The aggregate constructor already guarantees finite nonnegative bins.
+        let mut pairs = Vec::new();
+        let mut mass = 0.0;
+        for (k, &p) in agg.pmf().iter().enumerate() {
+            if p > 0.0 {
+                pairs.push((k as f64 * agg.step(), p));
+                mass += p;
+            }
+        }
+        if pairs.is_empty() {
+            return Err(PricingError::EmptyInput(if unlimited.is_some() {
+                "limited aggregate distribution has no positive probability mass"
+            } else {
+                "aggregate distribution has no positive probability mass"
+            }));
+        }
+        if (mass - 1.0).abs() > 1e-3 {
+            return Err(PricingError::InvalidParameter(if unlimited.is_some() {
+                "limited aggregate distribution tail truncation exceeds 1e-3; increase grid size"
+            } else {
+                "aggregate distribution tail truncation exceeds 1e-3; increase grid size"
+            }));
+        }
+        for (_, p) in &mut pairs {
+            *p /= mass;
+        }
+        let base = unlimited.unwrap_or_else(|| pairs.iter().map(|(x, p)| x * p).sum());
+        require_positive(
+            base,
+            "normalized aggregate distribution mean must be positive",
+        )?;
+        for (x, _) in &mut pairs {
+            *x /= base;
+        }
+        Self::normalize(pairs)
+    }
+
+    /// Compute excess from the right and shortfall from the left to avoid
+    /// subtracting nearly equal values in the tails.
+    pub fn rows(self, scale: f64) -> Vec<TableMRow> {
+        let mut pairs = self.pairs;
+        for (r, _) in &mut pairs {
+            *r /= scale;
+        }
+        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        pairs.dedup_by(|next, prev| {
+            if (prev.0 - next.0).abs() <= ENTRY_RATIO_MERGE_TOL {
+                prev.1 += next.1;
+                true
+            } else {
+                false
+            }
+        });
+        let mut rows: Vec<_> = pairs
+            .iter()
+            .map(|&(entry_ratio, _)| TableMRow {
+                entry_ratio,
+                charge: 0.0,
+                savings: 0.0,
+            })
+            .collect();
+        let (mut tail, mut excess) = (0.0, 0.0);
+        for (&[(lo, _), (hi, p)], row) in pairs.array_windows().zip(&mut rows).rev() {
+            tail += p;
+            excess += tail * (hi - lo);
+            row.charge = excess;
+        }
+        let (mut cdf, mut shortfall) = (0.0, 0.0);
+        for (&[(lo, p), (hi, _)], row) in pairs.array_windows().zip(rows.iter_mut().skip(1)) {
+            cdf += p;
+            shortfall += cdf * (hi - lo);
+            row.savings = shortfall;
+        }
+        rows
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Payoff {
+    Charge { floor: f64 },
+    Savings,
+}
+
+/// Interpolate the requested payoff directly. Recovering a small shortfall
+/// from charge + r - 1 (or a small excess from charge - LER) loses precision.
+pub(super) fn interpolate<T>(
+    rows: &[T],
+    r: f64,
+    payoff: Payoff,
+    point: impl Fn(&T) -> (f64, f64),
+) -> f64 {
+    if !r.is_finite() {
+        return f64::NAN;
+    }
+    let r = r.max(0.0);
+    let (left, right) = rows.split_at(rows.partition_point(|row| point(row).0 < r));
+    match (left.last().map(&point), right.first().map(point)) {
+        (_, Some((x, value))) if x == r => value,
+        (Some((x0, y0)), Some((x1, y1))) => {
+            let width = x1 - x0;
+            ((x1 - r) / width) * y0 + ((r - x0) / width) * y1
+        }
+        (None, Some((first, value))) => match payoff {
+            Payoff::Charge { .. } => value + (first - r),
+            Payoff::Savings => 0.0,
+        },
+        (Some((last, value)), None) => match payoff {
+            Payoff::Charge { floor } => floor,
+            Payoff::Savings => value + (r - last),
+        },
+        (None, None) => 0.0,
+    }
 }
 
 /// Discrete Table M aggregate distribution row.
@@ -166,60 +296,23 @@ impl TableMEngine {
         entry_ratios: &[f64],
         probabilities: &[f64],
     ) -> Result<Self, PricingError> {
-        if entry_ratios.len() != probabilities.len() || entry_ratios.is_empty() {
-            return Err(PricingError::DimensionMismatch(
-                "entry ratios and probabilities must have matching non-empty length",
-            ));
-        }
+        Self::from_distribution(EntryDistribution::from_pdf(
+            entry_ratios,
+            probabilities,
+            "entry ratios and probabilities must have matching non-empty length",
+        )?)
+    }
 
-        let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(entry_ratios.len());
-        let mut sum_p = 0.0;
-        let mut sum_rp = 0.0;
-
-        for (&r, &p) in entry_ratios.iter().zip(probabilities.iter()) {
-            if !r.is_finite() || !p.is_finite() {
-                return Err(PricingError::InvalidParameter(
-                    "entry ratios and probabilities must be finite",
-                ));
-            }
-            if !(r >= 0.0) || !(p >= 0.0) {
-                return Err(PricingError::InvalidParameter(
-                    "entry ratios and probabilities must be non-negative",
-                ));
-            }
-            sum_p += p;
-            sum_rp += r * p;
-            pairs.push((r, p));
-        }
-
-        if !sum_p.is_finite() || (sum_p - 1.0).abs() > PROBABILITY_SUM_TOL {
-            return Err(PricingError::InvalidParameter(
-                "probabilities must sum to 1.0",
-            ));
-        }
-        let mean_r = sum_rp / sum_p;
-        if !mean_r.is_finite() || (mean_r - 1.0).abs() > MEAN_ENTRY_RATIO_BAND {
+    fn from_distribution(pdf: EntryDistribution) -> Result<Self, PricingError> {
+        let mean = pdf.mean;
+        if !mean.is_finite() || (mean - 1.0).abs() > MEAN_ENTRY_RATIO_BAND {
             return Err(PricingError::InvalidParameter(
                 "mean entry ratio must be within MEAN_ENTRY_RATIO_BAND of 1.0",
             ));
         }
-        for pair in &mut pairs {
-            pair.0 /= mean_r;
-            pair.1 /= sum_p;
-        }
-
-        let merged = sort_and_merge(pairs);
-        let rows = merged
-            .iter()
-            .zip(excess_and_shortfall(&merged))
-            .map(|(&(r, _), (charge, savings))| TableMRow {
-                entry_ratio: r,
-                charge,
-                savings,
-            })
-            .collect();
-
-        Ok(Self { rows })
+        Ok(Self {
+            rows: pdf.rows(mean),
+        })
     }
 
     /// Build Table M directly from a discrete [`AggregateLossDistribution`] produced by
@@ -231,49 +324,11 @@ impl TableMEngine {
     /// **renormalized retained pmf** (not `agg.mean()`, which is only checked to be finite and
     /// positive), so that `E[r] = 1` and `phi(0) = 1` hold exactly.
     pub fn from_aggregate(agg: &AggregateLossDistribution) -> Result<Self, PricingError> {
-        if !agg.mean().is_finite() || !(agg.mean() > 0.0) {
-            return Err(PricingError::NonPositiveValue(
-                "aggregate distribution mean must be finite and positive to normalize entry ratios",
-            ));
-        }
-        let mut xs = Vec::with_capacity(agg.pmf().len());
-        let mut probs = Vec::with_capacity(agg.pmf().len());
-        let mut total_p = 0.0;
-        for (k, &p) in agg.pmf().iter().enumerate() {
-            if !p.is_finite() || p < 0.0 {
-                return Err(PricingError::InvalidParameter(
-                    "aggregate pmf probabilities must be finite and non-negative",
-                ));
-            }
-            if p > 0.0 {
-                xs.push((k as f64) * agg.step());
-                probs.push(p);
-                total_p += p;
-            }
-        }
-        if !(total_p > 0.0) {
-            return Err(PricingError::EmptyInput(
-                "aggregate distribution has no positive probability mass",
-            ));
-        }
-        if (total_p - 1.0).abs() > 1e-3 {
-            return Err(PricingError::InvalidParameter(
-                "aggregate distribution tail truncation exceeds 1e-3; increase grid size",
-            ));
-        }
-        // Renormalize small numerical tail mass first, then compute exact normalized mean so E[r] == 1.0.
-        let mut norm_mean = 0.0;
-        for (x, p) in xs.iter().zip(probs.iter_mut()) {
-            *p /= total_p;
-            norm_mean += *x * *p;
-        }
-        if !norm_mean.is_finite() || !(norm_mean > 0.0) {
-            return Err(PricingError::NonPositiveValue(
-                "normalized aggregate distribution mean must be positive",
-            ));
-        }
-        let ratios: Vec<f64> = xs.into_iter().map(|x| x / norm_mean).collect();
-        Self::from_discrete_pdf(&ratios, &probs)
+        require_positive(
+            agg.mean(),
+            "aggregate distribution mean must be finite and positive to normalize entry ratios",
+        )?;
+        Self::from_distribution(EntryDistribution::from_aggregate(agg, None)?)
     }
 
     /// Evaluates insurance charge `phi(r)` at any entry ratio `r >= 0` using exact piecewise-linear
@@ -282,41 +337,15 @@ impl TableMEngine {
     /// For `0 <= r < rows[0].entry_ratio`, `P(Y >= rows[0].entry_ratio) = 1`, so
     /// `phi'(r) = -1` and `phi(r) = rows[0].charge + (rows[0].entry_ratio - r)`.
     pub fn charge_at(&self, r: f64) -> f64 {
-        if !r.is_finite() {
-            return f64::NAN;
-        }
-        let (Some(first), Some(last)) = (self.rows.first(), self.rows.last()) else {
-            return 0.0;
-        };
-        if r <= 0.0 {
-            return first.charge + first.entry_ratio;
-        }
-        if r <= first.entry_ratio {
-            return first.charge + (first.entry_ratio - r);
-        }
-        if r >= last.entry_ratio {
-            return 0.0;
-        }
-
-        let pos = match self
-            .rows
-            .binary_search_by(|row| row.entry_ratio.total_cmp(&r))
-        {
-            Ok(idx) => return self.rows[idx].charge,
-            Err(idx) => idx,
-        };
-
-        let r0 = &self.rows[pos - 1];
-        let r1 = &self.rows[pos];
-        let t = (r - r0.entry_ratio) / (r1.entry_ratio - r0.entry_ratio);
-        (1.0 - t) * r0.charge + t * r1.charge
+        interpolate(&self.rows, r, Payoff::Charge { floor: 0.0 }, |row| {
+            (row.entry_ratio, row.charge)
+        })
     }
 
-    /// Evaluates insurance savings `psi(r)` at any entry ratio `r`: `psi(r) = phi(r) + r - 1`.
+    /// Evaluates insurance savings `psi(r) = E[(r - Y)+]` directly on the savings grid.
     pub fn savings_at(&self, r: f64) -> f64 {
-        if !r.is_finite() {
-            return f64::NAN;
-        }
-        (self.charge_at(r) + r - 1.0).max(0.0)
+        interpolate(&self.rows, r, Payoff::Savings, |row| {
+            (row.entry_ratio, row.savings)
+        })
     }
 }

@@ -7,11 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-16
+
 ### Changed
+- Stream NCCI claims from per-thread buffers without raw pointer reads or a temporary claims vector. Keep the existing browser ABI and guard C entry points on native builds that support unwinding.
 - Use published `actuarial-core` 0.2.3 for compound Panjer and FFT, empirical RVaR, Euler and Myers–Read allocation, and shared severity integrals. Pricing retains its population SD convention and re-exports the core result types at their existing paths.
 - Expose common workflow types at the crate root and move the existing prelude to its own module. Pin the development toolchain and track the dependency lockfile for repeatable checks and WASM builds.
 
 ### Fixed
+- Scale the NCCI ratio when adding ballast overflows, so a finite modification does not become zero.
+- Solve capped rate changes with actuarial-core's Brent solver on the log multiplier. Validate feasibility and the achieved premium independently of currency units.
+- Preserve small surplus-share retentions per risk and reject overflowing portfolio totals.
+- Validate GLM reporting dimensions and matrix capacity. Share compensated summation across scenario totals, rate capping and surplus-share calculations.
+- Initialize both zero-inflated Poisson components with consistent weights and remove the artificial count exposure assigned to structural zeros. Exclude zero-weight rows from the EM stopping test.
+- Keep finite Tweedie log densities at extreme scales and report errors for unrepresentable log probabilities or likelihood totals.
+- Center Bühlmann–Straub loss rates before fitting and rescale extreme exposures and rates to protect variance estimates.
+- Interpolate Table M and L savings and Table L aggregate excess directly to preserve small payoffs.
+- Build severity probabilities from adjacent layer costs and retain the final layer directly, including rare tails on two-bin grids.
 - Hand invalid finite-difference probes to the derivative-free EVT optimizer and withhold standard errors when observed information is incomplete. Use actuarial-core triangular solves for delta-method errors.
 - Reduce repeated work and temporary storage in Bailey balance fits while retaining the checks for extreme loss scales.
 - Standardize random-intercept GLMM predictors during Newton solves and skip zero-weight factorial contributions. Keep intercept-only fits and unobserved group slots intact.

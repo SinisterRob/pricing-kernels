@@ -8,13 +8,13 @@
 //!   CAS Monograph No. 15.
 
 use super::aggregate::{
-    AggregateLossDistribution, FrequencyDistribution, fft_aggregate_loss,
-    mean_preserving_pmf_from_lev,
+    AggregateLossDistribution, FrequencyDistribution, fft_aggregate_loss, pmf_from_layers,
 };
 use super::capital::lower_quantile_index;
 use crate::error::PricingError;
 use crate::layers::CommercialLayer;
 use crate::special::regularized_incomplete_beta;
+use crate::validate::{require_finite, require_non_negative, require_positive};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
@@ -231,9 +231,7 @@ impl EventLossEntry {
 
     /// Conditional event severity survival function `S_i(x) = P(X_i > x)`.
     pub fn survival(&self, x: f64) -> Result<f64, PricingError> {
-        if !x.is_finite() {
-            return Err(PricingError::InvalidParameter("threshold x must be finite"));
-        }
+        require_finite(x, "threshold x must be finite")?;
         let params = self.beta_params()?;
         Ok(self.survival_with_params(x, params))
     }
@@ -280,11 +278,10 @@ pub fn elt_oep(entries: &[EventLossEntry], loss_threshold: f64) -> Result<f64, P
     if entries.is_empty() {
         return Err(PricingError::EmptyInput("ELT entries must not be empty"));
     }
-    if !loss_threshold.is_finite() || !(loss_threshold >= 0.0) {
-        return Err(PricingError::InvalidParameter(
-            "loss_threshold must be finite and non-negative",
-        ));
-    }
+    require_non_negative(
+        loss_threshold,
+        "loss_threshold must be finite and non-negative",
+    )?;
     let mut rate_exceeding = 0.0;
     for entry in entries {
         rate_exceeding += entry.annual_rate * entry.survival(loss_threshold)?;
@@ -418,11 +415,7 @@ pub fn elt_aggregate_distribution(
             "ELT total annual rate must be positive",
         ));
     }
-    if !step.is_finite() || !(step > 0.0) {
-        return Err(PricingError::NonPositiveValue(
-            "step must be finite and positive",
-        ));
-    }
+    require_positive(step, "step must be finite and positive")?;
     if fft_size < 2 || !fft_size.is_power_of_two() || fft_size > MAX_CAT_FFT_SIZE {
         return Err(PricingError::InvalidParameter(
             "fft_size must be a power of two in 2..=4_194_304",
@@ -461,10 +454,14 @@ pub fn elt_aggregate_distribution(
                     ));
                 }
                 let max_bin = max_bin_f as usize;
-                let lev: Vec<f64> = (0..=max_bin)
-                    .map(|j| beta_scaled_lev(entry, alpha, beta, (j as f64) * step))
-                    .collect();
-                let sev_pmf = mean_preserving_pmf_from_lev(&lev, step);
+                let mut previous_lev = 0.0;
+                let layers = (0..max_bin).map(|j| {
+                    let lev = beta_scaled_lev(entry, alpha, beta, (j + 1) as f64 * step);
+                    let layer = lev - previous_lev;
+                    previous_lev = lev;
+                    Ok(layer)
+                });
+                let sev_pmf = pmf_from_layers(step, layers)?;
                 for (slot, &p) in mix_pmf.iter_mut().zip(sev_pmf.iter()) {
                     *slot += weight * p;
                 }
@@ -543,11 +540,7 @@ impl YearLossTable {
                     "YLT event year must be < n_years",
                 ));
             }
-            if !ev.loss.is_finite() || !(ev.loss >= 0.0) {
-                return Err(PricingError::InvalidParameter(
-                    "YLT event loss must be finite and non-negative",
-                ));
-            }
+            require_non_negative(ev.loss, "YLT event loss must be finite and non-negative")?;
         }
         Ok(Self { n_years, events })
     }
@@ -592,11 +585,7 @@ impl YearLossTable {
     }
 
     fn exceedance_prob(&self, annual_losses: &[f64], threshold: f64) -> Result<f64, PricingError> {
-        if !threshold.is_finite() || !(threshold >= 0.0) {
-            return Err(PricingError::InvalidParameter(
-                "threshold must be finite and non-negative",
-            ));
-        }
+        require_non_negative(threshold, "threshold must be finite and non-negative")?;
         let exceed = annual_losses.iter().filter(|&&v| v > threshold).count();
         Ok((exceed as f64) / f64::from(self.n_years))
     }
@@ -724,7 +713,6 @@ fn empirical_pml(
             "YLT must contain at least one year",
         ));
     }
-    annual_losses.sort_by(f64::total_cmp);
     let idx = match convention {
         EmpiricalPmlConvention::RankReturnPeriod => {
             let ratio = (n as f64) / return_period;
@@ -738,7 +726,7 @@ fn empirical_pml(
         }
         EmpiricalPmlConvention::LowerQuantile => lower_quantile_index(n, 1.0 - 1.0 / return_period),
     };
-    Ok(annual_losses[idx])
+    Ok(*annual_losses.select_nth_unstable_by(idx, f64::total_cmp).1)
 }
 
 /// Deterministic SplitMix64-seeded Xoshiro256** PRNG for reproducible YLT simulation.

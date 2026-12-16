@@ -3,9 +3,11 @@
 //! and constrained rate-capping off-balance iteration (Werner & Modlin *Basic Ratemaking*).
 
 use crate::error::PricingError;
+use crate::numerics::compensated_sum;
 use crate::validate::{
     require_finite, require_non_negative, require_positive, require_unit_interval,
 };
+use actuarial_core::optimize::brent_root;
 use serde::{Deserialize, Serialize};
 
 // ===========================================================================
@@ -463,7 +465,8 @@ pub struct RateCappingResult {
 /// premiums `clamp(γ * P_i^ind, (1 + min_change) * P_i^curr, (1 + max_change) * P_i^curr)`
 /// achieve the exact target total premium `(1 + target_change) * Σ P_i^curr`.
 ///
-/// Uses feasibility validation followed by bracketing and Brent's method.
+/// Solves on the log multiplier with Brent's method, then checks that the
+/// achieved premium matches the target to a relative tolerance of `1e-10`.
 pub fn solve_capped_rate_off_balance(
     current_premiums: &[f64],
     indicated_premiums: &[f64],
@@ -491,158 +494,100 @@ pub fn solve_capped_rate_off_balance(
         ));
     }
 
-    let mut total_curr = 0.0;
-    let mut lo_bounds = Vec::with_capacity(n);
-    let mut hi_bounds = Vec::with_capacity(n);
-    for (&pc, &pi) in current_premiums.iter().zip(indicated_premiums.iter()) {
-        require_positive(pc, "current_premium must be > 0")?;
-        require_positive(pi, "indicated_premium must be > 0")?;
-        total_curr += pc;
-        lo_bounds.push((1.0 + min_change) * pc);
-        hi_bounds.push((1.0 + max_change) * pc);
-    }
-
-    let target_total = (1.0 + target_change) * total_curr;
-    let sum_lo: f64 = lo_bounds.iter().sum();
-    let sum_hi: f64 = hi_bounds.iter().sum();
-
-    if !total_curr.is_finite()
-        || !target_total.is_finite()
-        || !sum_lo.is_finite()
-        || !sum_hi.is_finite()
-    {
-        return Err(PricingError::OutOfBounds(
-            "rate capping totals overflowed floating-point range",
-        ));
-    }
-    if !(target_total >= sum_lo - 1e-12 * total_curr && target_total <= sum_hi + 1e-12 * total_curr)
-    {
+    if !(min_change..=max_change).contains(&target_change) {
         return Err(PricingError::OutOfBounds(
             "target_change is infeasible given [min_change, max_change] capping bounds",
         ));
     }
 
-    let eval_f = |gamma: f64| -> f64 {
-        let mut s = 0.0;
-        for i in 0..n {
-            s += (gamma * indicated_premiums[i]).clamp(lo_bounds[i], hi_bounds[i]);
+    let mut policies = Vec::with_capacity(n);
+    for (&current, &indicated) in current_premiums.iter().zip(indicated_premiums) {
+        require_positive(current, "current_premium must be > 0")?;
+        require_positive(indicated, "indicated_premium must be > 0")?;
+        let lo = (1.0 + min_change) * current;
+        let hi = (1.0 + max_change) * current;
+        if lo == 0.0 || !hi.is_finite() {
+            return Err(PricingError::OutOfBounds(
+                "rate cap outside positive floating-point range",
+            ));
         }
-        s - target_total
+        policies.push((indicated, lo, hi));
+    }
+
+    let total_curr = compensated_sum(current_premiums.iter().copied());
+    let target_total = (1.0 + target_change) * total_curr;
+    let sum_lo = compensated_sum(policies.iter().map(|&(_, lo, _)| lo));
+    let sum_hi = compensated_sum(policies.iter().map(|&(_, _, hi)| hi));
+    if !(target_total > 0.0 && target_total.is_finite() && sum_lo.is_finite() && sum_hi.is_finite())
+    {
+        return Err(PricingError::OutOfBounds(
+            "rate capping totals outside positive floating-point range",
+        ));
+    }
+
+    // At a cap, multiplying the total can differ by a rounding unit from
+    // summing the individually capped amounts. Feasibility was checked above.
+    let target = target_total.max(sum_lo).min(sum_hi);
+    // exp(ln(MAX)) rounds below MAX, which can exclude a valid endpoint.
+    let log_max = f64::MAX.ln();
+    let multiplier = |x: f64| if x >= log_max { f64::MAX } else { x.exp() };
+    let residual = |log_gamma: f64| {
+        let gamma = multiplier(log_gamma);
+        compensated_sum(
+            policies
+                .iter()
+                .map(|&(indicated, lo, hi)| (gamma * indicated).clamp(lo, hi)),
+        ) - target
     };
-
-    let tol = 1e-10 * target_total.max(1.0);
-
-    // Bracket [a, b] such that F(a) <= 0 <= F(b).
-    let mut a = 0.5_f64;
-    let mut fa = eval_f(a);
-    let mut expand = 0;
-    while fa > 0.0 && expand < 80 {
-        a *= 0.5;
-        fa = eval_f(a);
-        expand += 1;
+    // Start near one. Expanding only the missing side avoids many rounds
+    // of doubling or halving when the premium scales are far apart.
+    let mut a = -std::f64::consts::LN_2;
+    let mut b = std::f64::consts::LN_2;
+    let expand_low = residual(a) > 0.0;
+    let expand_high = residual(b) < 0.0;
+    if expand_low {
+        a = f64::from_bits(1).ln();
     }
-    if fa > 0.0 {
-        a = 0.0;
-        fa = eval_f(a);
+    if expand_high {
+        b = log_max;
     }
-
-    let mut b = 2.0_f64;
-    let mut fb = eval_f(b);
-    expand = 0;
-    while fb < 0.0 && expand < 1000 && b.is_finite() {
-        b *= 2.0;
-        fb = eval_f(b);
-        expand += 1;
-    }
-    if !b.is_finite() || !fb.is_finite() || fb < 0.0 {
+    if (expand_low && residual(a) > 0.0) || (expand_high && residual(b) < 0.0) {
         return Err(PricingError::OutOfBounds(
             "failed to bracket off-balance factor gamma within finite f64 range",
         ));
     }
-
-    // Brent's method on monotone piecewise-linear F(gamma) = 0.
-    let mut c = a;
-    let mut fc = fa;
-    let mut d = b - a;
-    let mut e = d;
-    let mut iterations = 0usize;
-
-    for iter in 0..200 {
-        iterations = iter + 1;
-        if fb.abs() <= tol || (b - a).abs() <= 1e-14 * b.abs().max(1.0) {
-            break;
-        }
-        if (fb > 0.0 && fc > 0.0) || (fb < 0.0 && fc < 0.0) {
-            c = a;
-            fc = fa;
-            d = b - a;
-            e = d;
-        }
-        if fc.abs() < fb.abs() {
-            a = b;
-            b = c;
-            c = a;
-            fa = fb;
-            fb = fc;
-            fc = fa;
-        }
-        let m = 0.5 * (c - b);
-        if e.abs() >= 1e-14 && fa.abs() > fb.abs() {
-            let s = fb / fa;
-            let (p, q) = if (a - c).abs() <= 1e-15 {
-                (2.0 * m * s, 1.0 - s)
-            } else {
-                let q0 = fa / fc;
-                let r = fb / fc;
-                (
-                    s * (2.0 * m * q0 * (q0 - r) - (b - a) * (r - 1.0)),
-                    (q0 - 1.0) * (r - 1.0) * (s - 1.0),
-                )
-            };
-            let (p, q) = if p > 0.0 { (p, -q) } else { (-p, q) };
-            let min1 = 3.0 * m * q - (1e-14 * q).abs();
-            let min2 = (e * q).abs();
-            if 2.0 * p < min1.min(min2) {
-                e = d;
-                d = p / q;
-            } else {
-                d = m;
-                e = d;
-            }
-        } else {
-            d = m;
-            e = d;
-        }
-        a = b;
-        fa = fb;
-        b += if d.abs() > 1e-14 {
-            d
-        } else if m > 0.0 {
-            1e-14
-        } else {
-            -1e-14
-        };
-        fb = eval_f(b);
+    let root = brent_root(residual, a, b, 1e-14, 200)?;
+    if !root.converged {
+        return Err(PricingError::NonConvergence(
+            "off-balance factor did not converge",
+        ));
     }
-
-    let gamma = b;
+    let gamma = multiplier(root.x);
+    let iterations = root.iterations;
     let mut capped_premiums = Vec::with_capacity(n);
     let mut capped_changes = Vec::with_capacity(n);
-    let mut achieved_total = 0.0;
     let mut n_at_lower = 0usize;
     let mut n_at_upper = 0usize;
 
-    for i in 0..n {
-        let raw = gamma * indicated_premiums[i];
-        let capped = raw.clamp(lo_bounds[i], hi_bounds[i]);
-        if raw <= lo_bounds[i] + 1e-12 {
+    for (&current, &(indicated, lo, hi)) in current_premiums.iter().zip(&policies) {
+        let capped = (gamma * indicated).clamp(lo, hi);
+        if capped == lo {
             n_at_lower += 1;
-        } else if raw >= hi_bounds[i] - 1e-12 {
+        } else if capped == hi {
             n_at_upper += 1;
         }
         capped_premiums.push(capped);
-        capped_changes.push(capped / current_premiums[i] - 1.0);
-        achieved_total += capped;
+        let change = capped / current - 1.0;
+        if !change.is_finite() {
+            return Err(PricingError::OutOfBounds("capped rate change overflowed"));
+        }
+        capped_changes.push(change);
+    }
+    let achieved_total = compensated_sum(capped_premiums.iter().copied());
+    if !achieved_total.is_finite() || (achieved_total - target_total).abs() > 1e-10 * target_total {
+        return Err(PricingError::NonConvergence(
+            "capped premiums do not achieve the target total",
+        ));
     }
 
     Ok(RateCappingResult {

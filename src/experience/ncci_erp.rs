@@ -1,6 +1,7 @@
 //! NCCI Workers' Compensation Experience Rating Plan (ERP) and off-balance kernels.
 
 use crate::error::PricingError;
+use crate::validate::{require_non_negative, require_positive};
 use serde::{Deserialize, Serialize};
 
 /// Fraction of a medical-only claim's incurred loss that remains ratable under the NCCI
@@ -23,7 +24,8 @@ const MOD_HALF_UP_GUARD: f64 = 1e-9;
 
 /// Round a non-negative modification half-up to [`NCCI_MOD_DECIMALS`] decimals.
 fn round_mod_half_up(x: f64) -> f64 {
-    let scale = 10f64.powi(NCCI_MOD_DECIMALS);
+    // Use an exact integer scale for the published decimal places.
+    let scale = f64::from(10_u32.pow(NCCI_MOD_DECIMALS as u32));
     (x * scale + 0.5 + MOD_HALF_UP_GUARD).floor() / scale
 }
 
@@ -56,11 +58,10 @@ impl NcciAccidentLimitation {
         per_claim_limit: f64,
         multiple_claim_limit: f64,
     ) -> Result<Self, PricingError> {
-        if !per_claim_limit.is_finite() || !(per_claim_limit > 0.0) {
-            return Err(PricingError::NonPositiveValue(
-                "per claim accident limitation must be finite and positive",
-            ));
-        }
+        require_positive(
+            per_claim_limit,
+            "per claim accident limitation must be finite and positive",
+        )?;
         if !multiple_claim_limit.is_finite() || !(multiple_claim_limit >= per_claim_limit) {
             return Err(PricingError::InvalidParameter(
                 "multiple claim accident limitation must be finite and >= per claim limitation",
@@ -140,16 +141,11 @@ pub struct NcciErpResult {
 }
 
 fn validate_spec(spec: &NcciErpSpec) -> Result<(), PricingError> {
-    if !spec.expected_losses.is_finite() || !(spec.expected_losses > 0.0) {
-        return Err(PricingError::NonPositiveValue(
-            "expected losses must be finite and positive",
-        ));
-    }
-    if !spec.split_point.is_finite() || !(spec.split_point > 0.0) {
-        return Err(PricingError::NonPositiveValue(
-            "split point must be finite and positive",
-        ));
-    }
+    require_positive(
+        spec.expected_losses,
+        "expected losses must be finite and positive",
+    )?;
+    require_positive(spec.split_point, "split point must be finite and positive")?;
     if !(spec.d_ratio.is_finite() && spec.d_ratio > 0.0 && spec.d_ratio < 1.0) {
         return Err(PricingError::InvalidParameter(
             "d_ratio must be finite and strictly between 0.0 and 1.0",
@@ -160,11 +156,7 @@ fn validate_spec(spec: &NcciErpSpec) -> Result<(), PricingError> {
             "weight_w must be finite and between 0.0 and 1.0",
         ));
     }
-    if !spec.ballast_b.is_finite() || !(spec.ballast_b >= 0.0) {
-        return Err(PricingError::InvalidParameter(
-            "ballast_b must be finite and non-negative",
-        ));
-    }
+    require_non_negative(spec.ballast_b, "ballast_b must be finite and non-negative")?;
     Ok(())
 }
 
@@ -175,11 +167,7 @@ fn ratable_claim_loss(
     limitation: Option<&NcciAccidentLimitation>,
 ) -> Result<f64, PricingError> {
     let mut loss = claim.incurred;
-    if !loss.is_finite() || !(loss >= 0.0) {
-        return Err(PricingError::InvalidParameter(
-            "claim incurred must be finite and non-negative",
-        ));
-    }
+    require_non_negative(loss, "claim incurred must be finite and non-negative")?;
     if spec.apply_era && claim.is_medical_only {
         loss *= ERA_MEDICAL_ONLY_RATABLE_FACTOR;
     }
@@ -204,7 +192,17 @@ fn finalize_mod(
         actual_primary + ratable_excess_actual + ratable_excess_expected + spec.ballast_b;
     let denominator = spec.expected_losses + spec.ballast_b;
 
-    let mod_factor_unrounded = numerator / denominator;
+    let mod_factor_unrounded = if numerator.is_finite() && denominator.is_finite() {
+        numerator / denominator
+    } else {
+        // The ratio can be finite even when adding ballast overflows.
+        // A common power-of-two scale keeps all four terms in range.
+        (actual_primary * 0.25
+            + ratable_excess_actual * 0.25
+            + ratable_excess_expected * 0.25
+            + spec.ballast_b * 0.25)
+            / (spec.expected_losses * 0.25 + spec.ballast_b * 0.25)
+    };
     let mod_factor = round_mod_half_up(mod_factor_unrounded);
     if !mod_factor_unrounded.is_finite() || !mod_factor.is_finite() {
         return Err(PricingError::OutOfBounds(
@@ -236,12 +234,20 @@ pub fn calculate_ncci_experience_mod(
     spec: &NcciErpSpec,
     claims: &[ExperienceClaim],
 ) -> Result<NcciErpResult, PricingError> {
+    calculate_ncci_from_claims(spec, claims.iter().copied())
+}
+
+/// The slice and browser scratch buffers use the same claim validation and split.
+pub(crate) fn calculate_ncci_from_claims(
+    spec: &NcciErpSpec,
+    claims: impl Iterator<Item = ExperienceClaim>,
+) -> Result<NcciErpResult, PricingError> {
     validate_spec(spec)?;
 
     let mut actual_primary = 0.0;
     let mut actual_excess = 0.0;
     for claim in claims {
-        let loss = ratable_claim_loss(spec, claim, None)?;
+        let loss = ratable_claim_loss(spec, &claim, None)?;
         actual_primary += loss.min(spec.split_point);
         actual_excess += (loss - spec.split_point).max(0.0);
     }

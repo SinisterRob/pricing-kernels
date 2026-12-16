@@ -10,8 +10,9 @@
 use super::irls_glm::GlmFamily;
 use super::tweedie::{TweedieSeries, maximize_over_dispersion, tweedie_log_likelihood};
 use crate::error::PricingError;
-use crate::linalg::cholesky_invert;
 use crate::special::ln_gamma;
+use crate::validate::require_positive;
+use actuarial_core::linalg::invert_spd;
 use serde::{Deserialize, Serialize};
 
 /// Point on an exposure-weighted Lorenz curve.
@@ -84,11 +85,10 @@ pub fn weighted_gini_index(
             "total exposures overflowed or is non-positive",
         ));
     }
-    if !total_loss.is_finite() || !(total_loss > 0.0) {
-        return Err(PricingError::NonPositiveValue(
-            "total actual_losses must be finite and positive for Lorenz/Gini calculation",
-        ));
-    }
+    require_positive(
+        total_loss,
+        "total actual_losses must be finite and positive for Lorenz/Gini calculation",
+    )?;
 
     let mut curve = Vec::with_capacity(n + 1);
     curve.push(LorenzCurvePoint {
@@ -379,11 +379,7 @@ pub fn glm_information_criteria(
             "y, mu, and weights must have matching non-empty length",
         ));
     }
-    if !dispersion.is_finite() || !(dispersion > 0.0) {
-        return Err(PricingError::NonPositiveValue(
-            "dispersion must be finite and positive",
-        ));
-    }
+    require_positive(dispersion, "dispersion must be finite and positive")?;
 
     let mut deviance = 0.0;
     let mut pearson_chi2 = 0.0;
@@ -601,7 +597,7 @@ pub fn variance_inflation_factors(
     for d in corr.iter_mut().step_by(n_features + 1) {
         *d = 1.0;
     }
-    let inv_corr = cholesky_invert(&corr, n_features)?;
+    let inv_corr = invert_spd(&corr, n_features)?;
     Ok(inv_corr
         .iter()
         .step_by(n_features + 1)

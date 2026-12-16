@@ -1,0 +1,5 @@
+config	mir_calls	panic_candidates	ffi_findings
+all	17074	0	0
+default	17001	0	0
+wasm	17079	0	0
+windows	17001	0	0

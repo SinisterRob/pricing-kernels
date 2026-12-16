@@ -72,7 +72,7 @@ index 810c458..2695056 100644
 +search path.
 diff --git a/updated/pricing-probe/Cargo.lock b/updated/pricing-probe/Cargo.lock
 new file mode 100644
-index 0000000..e19d92d
+index 0000000..bbc91fd
 --- /dev/null
 +++ b/updated/pricing-probe/Cargo.lock
 @@ -0,0 +1,302 @@
@@ -235,7 +235,7 @@ index 0000000..e19d92d
 +
 +[[package]]
 +name = "pricing-kernels"
-+version = "0.4.2"
++version = "0.4.3"
 +dependencies = [
 + "actuarial-core",
 + "serde",
@@ -576,10 +576,44 @@ index 236bc77..d2d863b 100644
              tx.commit()?;
              if stage == 14 {
 diff --git a/original/src/mir.rs b/updated/src/mir.rs
-index 2ac268c..a74e11f 100644
+index 2ac268c..66673f8 100644
 --- a/original/src/mir.rs
 +++ b/updated/src/mir.rs
-@@ -135,10 +135,42 @@ fn inspect(body: &str) -> Vec<(usize, &'static str, String)> {
+@@ -18,6 +18,24 @@ fn blocks(s: &str) -> Vec<usize> {
+         .filter_map(|x| x.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok())
+         .collect()
+ }
++// A namespace reference in a type or a guard isn't a call to panic.
++// Check each occurrence so another panic in the statement is still reported.
++fn panic_reference(statement: &str) -> bool {
++    statement.match_indices("::panic").any(|(at, _)| {
++        let path = &statement[at..];
++        !path.starts_with("::panic::catch_unwind::<")
++            && !path.starts_with("::panic::AssertUnwindSafe<")
++    })
++}
++
++fn direct_catch(body: &str) -> bool {
++    body.lines().any(|line| {
++        line.split_once(" = ").is_some_and(|(_, rhs)| {
++            rhs.starts_with("std::panic::catch_unwind::<") && rhs.contains(" -> ")
++        })
++    })
++}
++
+ fn inspect(body: &str) -> Vec<(usize, &'static str, String)> {
+     let mut edges = HashMap::new();
+     let mut vars = HashSet::new();
+@@ -55,7 +73,7 @@ fn inspect(body: &str) -> Vec<(usize, &'static str, String)> {
+             edges.insert(bb, succ);
+         }
+         if s.starts_with("assert(")
+-            || s.contains("::panic")
++            || panic_reference(s)
+             || s.contains("::unwrap(")
+             || s.contains("::expect(")
+         {
+@@ -135,10 +153,42 @@ fn inspect(body: &str) -> Vec<(usize, &'static str, String)> {
          })
          .collect()
  }
@@ -624,15 +658,48 @@ index 2ac268c..a74e11f 100644
          let text = fs::read_to_string(dir.join("compiler").join(key).join(format!("{cfg}.mir")))?;
          let mut insert = tx.prepare("INSERT INTO mir_review VALUES(?,?,?,?,?,?)")?;
          let mut seen = HashSet::new();
-@@ -163,7 +195,7 @@ pub fn audit(db: &mut Connection, key: &str, dir: &Path) -> Result<()> {
+@@ -163,9 +213,9 @@ pub fn audit(db: &mut Connection, key: &str, dir: &Path) -> Result<()> {
              };
              let name = sig.split('(').next().unwrap_or("");
              let short = name.rsplit("::").next().unwrap_or("");
 -            if exports.contains(short) {
 +            if exports.contains(short) || pricing_export(kernel, cfg, name) {
                  seen.insert(short);
-                 if !body.contains("catch_unwind") {
+-                if !body.contains("catch_unwind") {
++                if !direct_catch(body) {
                      insert.execute(params![
+                         key,
+                         cfg,
+@@ -214,6 +264,29 @@ pub fn audit(db: &mut Connection, key: &str, dir: &Path) -> Result<()> {
+     ensure!(count == 0 && ffi == 0, "MIR screening unresolved");
+     Ok(())
+ }
++#[test]
++fn unwind_guards_are_not_panic_calls() {
++    let guard = "let mut _1: std::panic::AssertUnwindSafe<F>;\n_2 = std::panic::catch_unwind::<F, ()>(move _1) -> [return: bb1, unwind continue];";
++    assert!(direct_catch(guard));
++    assert!(inspect(guard).is_empty());
++    assert!(!direct_catch(
++        "_0 = helper_catch_unwind() -> [return: bb1];"
++    ));
++    assert!(!direct_catch("let _1: std::panic::AssertUnwindSafe<F>;"));
++    for line in [
++        "assert(move _2, \"index out of bounds\") -> [success: bb1];",
++        "_0 = core::panicking::panic_fmt(move _1) -> unwind continue;",
++        "_0 = std::panic::panic_any::<u8>(const 1_u8) -> unwind continue;",
++        "_0 = std::panic::resume_unwind(move _1) -> unwind continue;",
++        "_0 = core::panicking::panic::<std::panic::AssertUnwindSafe<F>>();",
++        "_0 = Option::<u8>::unwrap(move _1) -> [return: bb2];",
++    ] {
++        let rows = inspect(&format!("{guard}\n{line}"));
++        assert_eq!(rows.len(), 1);
++        assert_eq!(rows[0].1, "panic");
++    }
++}
++
+ #[test]
+ fn guarded_branch() {
+     let body = "let mut _0: f64;\nbb0: {\n_2 = f64::is_finite(copy _1) -> [return: bb1, unwind continue];\nbb1: {\nswitchInt(move _2) -> [0: bb4, otherwise: bb2];\nbb2: {\n_3 = Gt(copy _1, const 0f64);\nswitchInt(move _3) -> [0: bb4, otherwise: bb3];\nbb3: {\n_0 = Div(copy _5, copy _1);\nbb4: {\n_0 = Div(copy _5, copy _1);";
 diff --git a/original/src/stages.rs b/updated/src/stages.rs
 index 3a2cf1d..8be5f5a 100644
 --- a/original/src/stages.rs

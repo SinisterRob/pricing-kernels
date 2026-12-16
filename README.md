@@ -189,6 +189,12 @@ Historical single-threaded `--release` Criterion medians on an Intel Core i9-149
 
 </details>
 
+## Browser and native exports
+
+The `wasm` feature exposes twelve C entry points. Numeric errors return `NaN`. Check that `pk_max_claims()` is positive and that both claim pointers are nonzero before writing. The amounts are `Float64Array` elements and the medical-only flags are bytes. Any nonzero flag means medical-only. Populate the first `n` slots before each call to `pk_ncci_experience_mod`. The caller must check that `n` is an integer between zero and capacity before passing it as a WebAssembly `i32`.
+
+Keep the buffers on the calling thread and within the same instance. Recreate JavaScript views after memory growth. The [smoke test](https://github.com/SinisterRob/pricing-kernels/blob/main/scripts/wasm-smoke.mjs) shows the calling convention. Native builds with unwinding enabled translate caught panics to `NaN`, zero capacity or a null pointer. The browser build uses `panic=abort`. An unexpected trap requires the host to discard the instance.
+
 ## Running the Tests
 
 The checkout pins Rust 1.100.1 for development. The library supports Rust 1.97 or later. With cargo-nextest and Node installed, the following commands include the longer Monte Carlo test and exercise the compiled browser exports.

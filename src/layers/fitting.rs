@@ -7,6 +7,7 @@
 use crate::error::{PricingError, SolverOptions};
 use crate::layers::SeverityDistribution;
 use crate::special::{ln_gamma, log_gamma_q, log_normal_survival};
+use crate::validate::require_positive;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::TAU;
 
@@ -473,11 +474,10 @@ pub fn fit_severity_mle(
             make_fit_result(dist, 1, ll, total_w, n_censored, 1, false)
         }
         SeverityFamily::SingleParameterPareto { threshold } => {
-            if !threshold.is_finite() || !(threshold > 0.0) {
-                return Err(PricingError::NonPositiveValue(
-                    "SingleParameterPareto threshold must be finite and positive",
-                ));
-            }
+            require_positive(
+                threshold,
+                "SingleParameterPareto threshold must be finite and positive",
+            )?;
             let mut denom = 0.0;
             for obs in observations {
                 if obs.loss <= threshold {

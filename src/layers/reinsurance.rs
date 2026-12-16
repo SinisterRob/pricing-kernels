@@ -5,6 +5,8 @@
 use crate::error::PricingError;
 use crate::experience::TableMEngine;
 use crate::layers::{CommercialLayer, LayerTower};
+use crate::numerics::CompensatedSum;
+use crate::validate::{require_non_negative, require_positive, require_unit_interval};
 use serde::{Deserialize, Serialize};
 
 /// Validated historical treaty experience container pairing subject-premium years and large claims.
@@ -21,37 +23,13 @@ impl TreatyExperience {
         years: Vec<HistoricalTreatyYear>,
         claims: Vec<HistoricalTreatyClaim>,
     ) -> Result<Self, PricingError> {
-        if years.is_empty() {
-            return Err(PricingError::EmptyInput(
-                "at least one historical treaty year is required",
-            ));
-        }
-        for y in &years {
-            if !y.subject_premium.is_finite()
-                || !y.on_level_factor.is_finite()
-                || !y.exposure_trend_factor.is_finite()
-                || !(y.subject_premium > 0.0)
-                || !(y.on_level_factor > 0.0)
-                || !(y.exposure_trend_factor > 0.0)
-            {
-                return Err(PricingError::NonPositiveValue(
-                    "subject_premium, on_level_factor, and exposure_trend_factor must be finite and positive",
-                ));
-            }
+        require_years(&years)?;
+        for year in &years {
+            year.validate()?;
         }
         for c in &claims {
-            if !c.incurred.is_finite()
-                || !c.severity_trend_factor.is_finite()
-                || !c.development_factor.is_finite()
-                || !(c.incurred >= 0.0)
-                || !(c.severity_trend_factor > 0.0)
-                || !(c.development_factor > 0.0)
-            {
-                return Err(PricingError::InvalidParameter(
-                    "claim incurred must be >= 0 and trend/development factors must be finite and positive",
-                ));
-            }
-            if !years.iter().any(|y| y.year == c.year) {
+            c.validate()?;
+            if year_index(&years, c.year).is_none() {
                 return Err(PricingError::OutOfBounds(
                     "claim year does not match any historical treaty year",
                 ));
@@ -82,11 +60,7 @@ impl TreatyExperience {
         &self,
         tower: &LayerTower,
     ) -> Result<Vec<BurningCostResult>, PricingError> {
-        let mut results = Vec::with_capacity(tower.len());
-        for layer in tower.layers() {
-            results.push(burning_cost_xl(&self.years, &self.claims, layer)?);
-        }
-        Ok(results)
+        burning_costs(&self.years, &self.claims, tower.layers())
     }
 }
 
@@ -151,11 +125,7 @@ pub fn blend_exposure_and_experience(
 
     let z = match rule {
         BlendCredibilityRule::Fixed(z) => {
-            if !z.is_finite() || !(z >= 0.0) || !(z <= 1.0) {
-                return Err(PricingError::InvalidParameter(
-                    "fixed credibility_z must be finite and in [0, 1]",
-                ));
-            }
+            require_unit_interval(z, "fixed credibility_z must be finite and in [0, 1]")?;
             z
         }
         BlendCredibilityRule::SquareRoot {
@@ -194,11 +164,7 @@ pub fn blend_exposure_and_experience(
     let technical_premium = match subject_premium {
         None => None,
         Some(prem) => {
-            if !prem.is_finite() || !(prem > 0.0) {
-                return Err(PricingError::NonPositiveValue(
-                    "subject_premium must be finite and positive",
-                ));
-            }
+            require_positive(prem, "subject_premium must be finite and positive")?;
             Some(blended_rate * prem / (1.0 - expense_and_margin_load))
         }
     };
@@ -236,6 +202,60 @@ pub struct HistoricalTreatyClaim {
     pub severity_trend_factor: f64,
     /// Loss development factor to ultimate (use `1.0` if already at ultimate).
     pub development_factor: f64,
+}
+
+fn require_years(years: &[HistoricalTreatyYear]) -> Result<(), PricingError> {
+    if years.is_empty() {
+        return Err(PricingError::EmptyInput(
+            "at least one historical treaty year is required",
+        ));
+    }
+    Ok(())
+}
+
+// Most treaties list consecutive years. Verify the offset before falling
+// back to a search so unsorted or sparse years retain their input order.
+fn year_index(years: &[HistoricalTreatyYear], year: i32) -> Option<usize> {
+    let index = year.abs_diff(years.first()?.year) as usize;
+    if years.get(index).is_some_and(|y| y.year == year) {
+        Some(index)
+    } else {
+        years.iter().position(|y| y.year == year)
+    }
+}
+
+impl HistoricalTreatyYear {
+    fn validate(&self) -> Result<(), PricingError> {
+        if !self.subject_premium.is_finite()
+            || !self.on_level_factor.is_finite()
+            || !self.exposure_trend_factor.is_finite()
+            || !(self.subject_premium > 0.0)
+            || !(self.on_level_factor > 0.0)
+            || !(self.exposure_trend_factor > 0.0)
+        {
+            return Err(PricingError::NonPositiveValue(
+                "subject_premium, on_level_factor, and exposure_trend_factor must be finite and positive",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl HistoricalTreatyClaim {
+    fn validate(&self) -> Result<(), PricingError> {
+        if !self.incurred.is_finite()
+            || !self.severity_trend_factor.is_finite()
+            || !self.development_factor.is_finite()
+            || !(self.incurred >= 0.0)
+            || !(self.severity_trend_factor > 0.0)
+            || !(self.development_factor > 0.0)
+        {
+            return Err(PricingError::InvalidParameter(
+                "claim incurred must be >= 0 and trend/development factors must be finite and positive",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Per-year burning cost breakdown.
@@ -278,13 +298,21 @@ pub fn burning_cost_xl(
     claims: &[HistoricalTreatyClaim],
     layer: &CommercialLayer,
 ) -> Result<BurningCostResult, PricingError> {
-    if years.is_empty() {
-        return Err(PricingError::EmptyInput(
-            "at least one historical treaty year is required",
-        ));
-    }
-    layer.validate()?;
+    burning_costs(years, claims, std::slice::from_ref(layer))?
+        .pop()
+        .ok_or(PricingError::EmptyInput("missing treaty layer"))
+}
 
+// Process claims in input order to retain the standalone summation order.
+fn burning_costs(
+    years: &[HistoricalTreatyYear],
+    claims: &[HistoricalTreatyClaim],
+    layers: &[CommercialLayer],
+) -> Result<Vec<BurningCostResult>, PricingError> {
+    require_years(years)?;
+    for layer in layers {
+        layer.validate()?;
+    }
     let mut by_year: Vec<BurningCostYearResult> = Vec::with_capacity(years.len());
     let mut total_adj_prem = 0.0;
 
@@ -294,17 +322,7 @@ pub fn burning_cost_xl(
                 "duplicate year encountered in historical treaty years",
             ));
         }
-        if !y.subject_premium.is_finite()
-            || !y.on_level_factor.is_finite()
-            || !y.exposure_trend_factor.is_finite()
-            || !(y.subject_premium > 0.0)
-            || !(y.on_level_factor > 0.0)
-            || !(y.exposure_trend_factor > 0.0)
-        {
-            return Err(PricingError::NonPositiveValue(
-                "subject_premium, on_level_factor, and exposure_trend_factor must be finite and positive",
-            ));
-        }
+        y.validate()?;
         let adj = y.subject_premium * y.on_level_factor * y.exposure_trend_factor;
         total_adj_prem += adj;
         by_year.push(BurningCostYearResult {
@@ -316,47 +334,49 @@ pub fn burning_cost_xl(
         });
     }
 
-    let mut total_ceded = 0.0;
-    let mut total_layer_claims = 0usize;
-
-    for c in claims {
-        if !c.incurred.is_finite()
-            || !c.severity_trend_factor.is_finite()
-            || !c.development_factor.is_finite()
-            || !(c.incurred >= 0.0)
-            || !(c.severity_trend_factor > 0.0)
-            || !(c.development_factor > 0.0)
-        {
-            return Err(PricingError::InvalidParameter(
-                "claim incurred must be >= 0 and trend/development factors must be finite and positive",
-            ));
-        }
-        let Some(yr_entry) = by_year.iter_mut().find(|entry| entry.year == c.year) else {
+    let mut results = vec![
+        BurningCostResult {
+            by_year,
+            total_adjusted_subject_premium: total_adj_prem,
+            total_layer_ceded_loss: 0.0,
+            overall_burning_cost_rate: 0.0,
+            total_layer_claims: 0,
+        };
+        layers.len()
+    ];
+    let ordered = layers.is_sorted_by(|a, b| a.attachment <= b.attachment);
+    for claim in claims {
+        claim.validate()?;
+        let Some(index) = year_index(years, claim.year) else {
             return Err(PricingError::InvalidParameter(
                 "claim year does not match any provided HistoricalTreatyYear",
             ));
         };
-        let adj_loss = c.incurred * c.severity_trend_factor * c.development_factor;
-        let payout = layer.payout(adj_loss);
-        if payout > 0.0 {
-            yr_entry.layer_ceded_loss += payout;
-            yr_entry.layer_claim_count += 1;
-            total_ceded += payout;
-            total_layer_claims += 1;
+        let loss = claim.incurred * claim.severity_trend_factor * claim.development_factor;
+        if !loss.is_finite() {
+            continue; // As in CommercialLayer::payout, an overflow cannot produce a positive payout.
+        }
+        for (layer, result) in layers.iter().zip(&mut results) {
+            if ordered && loss <= layer.attachment {
+                break;
+            }
+            let payout = layer.validated_payout(loss);
+            if payout > 0.0 {
+                let year = &mut result.by_year[index];
+                year.layer_ceded_loss += payout;
+                year.layer_claim_count += 1;
+                result.total_layer_ceded_loss += payout;
+                result.total_layer_claims += 1;
+            }
         }
     }
-
-    for entry in &mut by_year {
-        entry.burning_cost_rate = entry.layer_ceded_loss / entry.adjusted_subject_premium;
+    for result in &mut results {
+        for year in &mut result.by_year {
+            year.burning_cost_rate = year.layer_ceded_loss / year.adjusted_subject_premium;
+        }
+        result.overall_burning_cost_rate = result.total_layer_ceded_loss / total_adj_prem;
     }
-
-    Ok(BurningCostResult {
-        by_year,
-        total_adjusted_subject_premium: total_adj_prem,
-        total_layer_ceded_loss: total_ceded,
-        overall_burning_cost_rate: total_ceded / total_adj_prem,
-        total_layer_claims,
-    })
+    Ok(results)
 }
 
 /// Reinstatement premium basis for excess-of-loss treaties (Sundt 1991 / Clark 2014).
@@ -418,11 +438,7 @@ fn validate_reinstatement_inputs(
             "reinstatement_rates length must equal expected_layer_losses.len() - 1",
         ));
     }
-    if !layer_limit.is_finite() || !(layer_limit > 0.0) {
-        return Err(PricingError::NonPositiveValue(
-            "layer_limit must be finite and positive",
-        ));
-    }
+    require_positive(layer_limit, "layer_limit must be finite and positive")?;
     if !expense_ratio.is_finite() || !(expense_ratio >= 0.0) || !(expense_ratio < 1.0) {
         return Err(PricingError::InvalidParameter(
             "expense_ratio must be finite and in [0, 1)",
@@ -438,11 +454,7 @@ fn validate_reinstatement_inputs(
         total_expected_loss += s;
     }
     for &c_k in reinstatement_rates {
-        if !c_k.is_finite() || !(c_k >= 0.0) {
-            return Err(PricingError::InvalidParameter(
-                "reinstatement rates must be finite and non-negative",
-            ));
-        }
+        require_non_negative(c_k, "reinstatement rates must be finite and non-negative")?;
     }
     Ok(total_expected_loss)
 }
@@ -607,21 +619,12 @@ pub fn compound_poisson_reinstatement_slices(
     occurrence_layer_pmf: &[f64],
     n_slices: usize,
 ) -> Result<ReinstatementSliceExpectations, PricingError> {
-    if !layer_limit.is_finite() || !(layer_limit > 0.0) {
-        return Err(PricingError::NonPositiveValue(
-            "layer_limit must be finite and positive",
-        ));
-    }
-    if !poisson_frequency.is_finite() || !(poisson_frequency >= 0.0) {
-        return Err(PricingError::InvalidParameter(
-            "poisson_frequency must be finite and non-negative",
-        ));
-    }
-    if !step.is_finite() || !(step > 0.0) {
-        return Err(PricingError::NonPositiveValue(
-            "step must be finite and positive",
-        ));
-    }
+    require_positive(layer_limit, "layer_limit must be finite and positive")?;
+    require_non_negative(
+        poisson_frequency,
+        "poisson_frequency must be finite and non-negative",
+    )?;
+    require_positive(step, "step must be finite and positive")?;
     if occurrence_layer_pmf.is_empty() {
         return Err(PricingError::EmptyInput(
             "occurrence_layer_pmf must not be empty",
@@ -647,11 +650,10 @@ pub fn compound_poisson_reinstatement_slices(
     }
     let mut total = 0.0;
     for &p in occurrence_layer_pmf {
-        if !p.is_finite() || !(p >= 0.0) {
-            return Err(PricingError::InvalidParameter(
-                "occurrence_layer_pmf entries must be finite and non-negative",
-            ));
-        }
+        require_non_negative(
+            p,
+            "occurrence_layer_pmf entries must be finite and non-negative",
+        )?;
         total += p;
     }
     if (total - 1.0).abs() > PMF_SUM_TOL {
@@ -860,11 +862,7 @@ impl SlidingScaleSpec {
     /// Deterministic ceding commission rate at realized loss ratio `lr`.
     pub fn commission_at(&self, lr: f64) -> Result<f64, PricingError> {
         let max_lr = self.max_lr()?;
-        if !lr.is_finite() || !(lr >= 0.0) {
-            return Err(PricingError::InvalidParameter(
-                "loss ratio must be finite and non-negative",
-            ));
-        }
+        require_non_negative(lr, "loss ratio must be finite and non-negative")?;
         if lr <= self.min_lr {
             Ok(self.max_commission)
         } else if lr >= max_lr {
@@ -884,11 +882,7 @@ impl SlidingScaleSpec {
         table_m: &TableMEngine,
     ) -> Result<f64, PricingError> {
         let max_lr = self.max_lr()?;
-        if !expected_lr.is_finite() || !(expected_lr > 0.0) {
-            return Err(PricingError::NonPositiveValue(
-                "expected_lr must be finite and positive",
-            ));
-        }
+        require_positive(expected_lr, "expected_lr must be finite and positive")?;
         let r_min = self.min_lr / expected_lr;
         let r_max = max_lr / expected_lr;
         if !r_min.is_finite() || !r_max.is_finite() {
@@ -1130,17 +1124,28 @@ impl SurplusShareSpec {
     /// Cession share for a single risk with insured value `tiv > 0`.
     pub fn risk_cession_share(&self, tiv: f64) -> Result<f64, PricingError> {
         self.validate()?;
-        if !tiv.is_finite() || !(tiv > 0.0) {
-            return Err(PricingError::NonPositiveValue(
-                "risk TIV must be finite and positive",
-            ));
-        }
+        Ok(self.risk_shares(tiv)?.0)
+    }
+
+    // Evaluate the two shares separately. A small retained line can still
+    // be material when the cession rounds to one.
+    fn risk_shares(&self, tiv: f64) -> Result<(f64, f64), PricingError> {
+        require_positive(tiv, "risk TIV must be finite and positive")?;
         if tiv <= self.retention_line {
-            return Ok(0.0);
+            return Ok((0.0, 1.0));
         }
-        let ceded_amount =
-            (tiv - self.retention_line).min(self.number_of_lines * self.retention_line);
-        Ok((ceded_amount / tiv).clamp(0.0, 1.0))
+        let capacity = self.number_of_lines * self.retention_line;
+        if capacity < f64::MIN_POSITIVE {
+            // Form the ratio first if the capacity itself loses precision.
+            let ceded = ((self.retention_line / tiv) * self.number_of_lines)
+                .min((tiv - self.retention_line) / tiv);
+            return Ok((ceded, (1.0 - ceded).max(self.retention_line / tiv)));
+        }
+        let ceded = (tiv - self.retention_line).min(capacity);
+        let retained = (-self.number_of_lines)
+            .mul_add(self.retention_line, tiv)
+            .max(self.retention_line);
+        Ok((ceded / tiv, retained / tiv))
     }
 
     /// Apply this Surplus Share treaty across a portfolio of risks `(tivs, premiums, losses)`.
@@ -1163,26 +1168,48 @@ impl SurplusShareSpec {
             ));
         }
 
-        let mut gross_premium = 0.0;
-        let mut gross_loss = 0.0;
-        let mut ceded_premium = 0.0;
-        let mut ceded_loss = 0.0;
+        let mut gross_premium = CompensatedSum::default();
+        let mut gross_loss = CompensatedSum::default();
+        let mut ceded_premium = CompensatedSum::default();
+        let mut ceded_loss = CompensatedSum::default();
+        let mut retained_premium = CompensatedSum::default();
+        let mut retained_loss = CompensatedSum::default();
 
-        for i in 0..n {
-            let p = premiums[i];
-            let l = losses[i];
+        for ((&tiv, &p), &l) in tivs.iter().zip(premiums).zip(losses) {
             if !p.is_finite() || !l.is_finite() || !(p > 0.0) || !(l >= 0.0) {
                 return Err(PricingError::InvalidParameter(
                     "risk premiums must be finite > 0 and losses finite >= 0",
                 ));
             }
-            let c = self.risk_cession_share(tivs[i])?;
-            gross_premium += p;
-            gross_loss += l;
-            ceded_premium += c * p;
-            ceded_loss += c * l;
+            let (ceded, retained) = self.risk_shares(tiv)?;
+            gross_premium.add(p);
+            gross_loss.add(l);
+            ceded_premium.add(ceded * p);
+            ceded_loss.add(ceded * l);
+            retained_premium.add(retained * p);
+            retained_loss.add(retained * l);
         }
-
+        let gross_premium = gross_premium.total();
+        let gross_loss = gross_loss.total();
+        let ceded_premium = ceded_premium.total();
+        let ceded_loss = ceded_loss.total();
+        let retained_premium = retained_premium.total();
+        let retained_loss = retained_loss.total();
+        if ![
+            gross_premium,
+            gross_loss,
+            ceded_premium,
+            ceded_loss,
+            retained_premium,
+            retained_loss,
+        ]
+        .iter()
+        .all(|v| v.is_finite())
+        {
+            return Err(PricingError::OutOfBounds(
+                "SurplusShare portfolio totals overflowed",
+            ));
+        }
         let ceding_commission_dollars = ceded_premium * self.ceding_commission;
         Ok(ProportionalTreatyResult {
             gross_premium,
@@ -1190,8 +1217,8 @@ impl SurplusShareSpec {
             ceded_premium,
             ceded_loss,
             ceding_commission_dollars,
-            retained_premium: gross_premium - ceded_premium,
-            retained_loss: gross_loss - ceded_loss,
+            retained_premium,
+            retained_loss,
             reinsurer_margin: ceded_premium - ceded_loss - ceding_commission_dollars,
             effective_cession_share: ceded_premium / gross_premium,
         })

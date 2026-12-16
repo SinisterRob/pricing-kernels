@@ -15,6 +15,7 @@
 
 use crate::error::PricingError;
 use crate::special::ln_gamma;
+use crate::validate::require_non_negative;
 
 /// Relative magnitude (vs. the modal term) below which series terms are dropped.
 const SERIES_REL_TOL: f64 = 1e-17;
@@ -82,14 +83,24 @@ impl TweedieSeries {
         let alpha = self.alpha;
         let two_m_p = 2.0 - power;
         let one_m_p = 1.0 - power;
-        let lambda = mu.powf(two_m_p) / (phi * two_m_p);
+        // Form kappa first. Multiplying a subnormal dispersion by 2-p
+        // can round to zero, while dividing by a huge dispersion too soon
+        // can erase a representable intensity.
+        let kappa = mu.powf(two_m_p) / two_m_p;
         if y == 0.0 {
-            return Ok(-lambda);
+            let lambda = kappa / phi;
+            return if lambda.is_finite() {
+                Ok(-lambda)
+            } else {
+                Err(PricingError::NonConvergence(
+                    "Tweedie log probability at zero is not finite",
+                ))
+            };
         }
         let ln_z =
             -alpha * y.ln() + alpha * (power - 1.0).ln() - (1.0 - alpha) * phi.ln() - two_m_p.ln();
 
-        let j_mode_f = (y.powf(two_m_p) / (phi * two_m_p)).round().max(1.0);
+        let j_mode_f = (y.powf(two_m_p) / two_m_p / phi).round().max(1.0);
         if !(j_mode_f < SERIES_MAX_TERMS as f64) {
             return Err(PricingError::NonConvergence(
                 "Tweedie series modal index exceeds SERIES_MAX_TERMS",
@@ -128,8 +139,15 @@ impl TweedieSeries {
         }
         let ln_w = log_peak + sum.ln();
         let theta = mu.powf(one_m_p) / one_m_p;
-        let kappa = mu.powf(two_m_p) / two_m_p;
-        let ll = -y.ln() + ln_w + (y * theta - kappa) / phi;
+        let numerator = y * theta - kappa;
+        let exponent = if numerator.is_finite() {
+            numerator / phi
+        } else {
+            // Scale y |theta| in log space when theta or the product overflows.
+            let log_term = y.ln() + one_m_p * mu.ln() - (-one_m_p).ln() - phi.ln();
+            -log_term.exp() - kappa / phi
+        };
+        let ll = -y.ln() + ln_w + exponent;
         if ll.is_finite() {
             Ok(ll)
         } else {
@@ -149,15 +167,25 @@ pub(crate) fn tweedie_log_likelihood(
     weights: &[f64],
     phi: f64,
 ) -> Result<f64, PricingError> {
-    let mut ll = 0.0;
-    for i in 0..y.len() {
-        let wi = weights[i];
-        if wi <= 0.0 {
-            continue;
-        }
-        ll += series.log_density(y[i], mu[i], phi / wi)?;
+    if y.len() != mu.len() || y.len() != weights.len() {
+        return Err(PricingError::DimensionMismatch(
+            "Tweedie responses, means and weights must have equal lengths",
+        ));
     }
-    Ok(ll)
+    let mut ll = 0.0;
+    for ((&yi, &mean), &wi) in y.iter().zip(mu).zip(weights) {
+        require_non_negative(wi, "Tweedie weights must be finite and >= 0")?;
+        if wi > 0.0 {
+            ll += series.log_density(yi, mean, phi / wi)?;
+        }
+    }
+    if ll.is_finite() {
+        Ok(ll)
+    } else {
+        Err(PricingError::NonConvergence(
+            "weighted Tweedie log-likelihood is not finite",
+        ))
+    }
 }
 
 /// Maximize a log-likelihood `f(φ)` over the dispersion `φ > 0` by golden-section search on
@@ -211,4 +239,54 @@ where
         ));
     }
     Ok((phi_hat, ll))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prior_weights_scale_dispersion_and_skip_inactive_rows() {
+        let mut series = TweedieSeries::new(1.5).unwrap();
+        let ll = tweedie_log_likelihood(
+            &mut series,
+            &[0.0, f64::NAN, 0.0],
+            &[4.0, 0.0, 9.0],
+            &[0.5, 0.0, 2.0],
+            2.0,
+        )
+        .unwrap();
+        assert_eq!(ll, -7.0);
+    }
+
+    #[test]
+    fn prior_weights_and_dimensions_are_checked_before_accumulation() {
+        let mut series = TweedieSeries::new(1.5).unwrap();
+        for (means, weights) in [
+            (&[][..], &[1.0][..]),
+            (&[1.0][..], &[][..]),
+            (&[1.0, 2.0][..], &[1.0][..]),
+        ] {
+            assert!(matches!(
+                tweedie_log_likelihood(&mut series, &[0.0], means, weights, 1.0),
+                Err(PricingError::DimensionMismatch(_))
+            ));
+        }
+        for invalid in [-1.0, f64::NAN, f64::INFINITY] {
+            assert!(matches!(
+                tweedie_log_likelihood(&mut series, &[0.0], &[1.0], &[invalid], 1.0),
+                Err(PricingError::InvalidParameter(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn finite_log_masses_can_overflow_the_likelihood_sum() {
+        let mut series = TweedieSeries::new(1.5).unwrap();
+        assert!(series.log_density(0.0, 1.0, 2e-308).unwrap().is_finite());
+        assert!(matches!(
+            tweedie_log_likelihood(&mut series, &[0.0; 2], &[1.0; 2], &[1.0; 2], 2e-308),
+            Err(PricingError::NonConvergence(_))
+        ));
+    }
 }

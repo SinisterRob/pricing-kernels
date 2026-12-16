@@ -27,8 +27,6 @@ pub mod ilf;
 pub mod mbbefd;
 /// Closed-form truncated power moments of the severity families.
 mod moments;
-/// Globally adaptive, scale-aware Gauss–Kronrod quadrature.
-mod quadrature;
 /// Treaty reinsurance pricing (burning cost, reinstatements, sliding scale, corridors, profit commission).
 pub mod reinsurance;
 

@@ -2,6 +2,7 @@
 //! (Werner & Modlin *Basic Ratemaking*, Ch. 6).
 
 use crate::error::PricingError;
+use crate::validate::require_finite;
 use serde::{Deserialize, Serialize};
 
 /// Exponential loss & exposure trending kernel.
@@ -176,11 +177,7 @@ impl TwoStepTrendModel {
         historical_years: f64,
         prospective_years: f64,
     ) -> Result<f64, PricingError> {
-        if !historic_val.is_finite() {
-            return Err(PricingError::InvalidParameter(
-                "historic_val must be finite",
-            ));
-        }
+        require_finite(historic_val, "historic_val must be finite")?;
         let value = historic_val * self.compound_factor(historical_years, prospective_years)?;
         if !value.is_finite() || (value == 0.0 && historic_val != 0.0) {
             return Err(PricingError::OutOfBounds(

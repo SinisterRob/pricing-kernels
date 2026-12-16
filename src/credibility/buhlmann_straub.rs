@@ -205,114 +205,141 @@ pub fn buhlmann_straub(
         ));
     }
 
-    let mut total_periods = 0usize;
-    let mut group_total_weights = vec![0.0; n_groups];
-    let mut group_weighted_means = vec![0.0; n_groups];
-
-    for i in 0..n_groups {
-        let losses = groups_losses[i];
-        let weights = groups_weights[i];
+    let groups = groups_losses
+        .iter()
+        .copied()
+        .zip(groups_weights.iter().copied());
+    let mut df = 0usize;
+    let mut scale = 0.0_f64;
+    let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+    for (losses, weights) in groups.clone() {
         if losses.len() != weights.len() || losses.is_empty() {
             return Err(PricingError::DimensionMismatch(
                 "each group must have non-empty matching losses and weights",
             ));
         }
-        total_periods += losses.len();
-        let mut sum_p = 0.0;
-        let mut sum_px = 0.0;
-        for (&x, &p) in losses.iter().zip(weights.iter()) {
-            if !x.is_finite() || !p.is_finite() {
+        df = df
+            .checked_add(losses.len() - 1)
+            .ok_or(PricingError::OutOfBounds(
+                "Bühlmann-Straub degrees of freedom overflow",
+            ))?;
+        for (&x, &w) in losses.iter().zip(weights) {
+            if !x.is_finite() || !w.is_finite() {
                 return Err(PricingError::InvalidParameter(
                     "losses and weights must be finite",
                 ));
             }
-            if !(p > 0.0) {
+            if w <= 0.0 {
                 return Err(PricingError::NonPositiveValue(
                     "weights must be strictly positive",
                 ));
             }
-            sum_p += p;
-            sum_px += p * x;
+            scale = scale.max(w);
+            low = low.min(x);
+            high = high.max(x);
         }
-        group_total_weights[i] = sum_p;
-        group_weighted_means[i] = sum_px / sum_p;
     }
-
-    if total_periods <= n_groups {
+    if df == 0 {
         return Err(PricingError::InvalidParameter(
             "total observations must exceed number of groups",
         ));
     }
 
-    // 1. Expected Process Variance (s^2 = EPV):
-    // s^2 = (1 / sum_i (n_i - 1)) * sum_i sum_j P_ij * (X_ij - X_bar_i)^2
-    let mut s2_num = 0.0;
-    for i in 0..n_groups {
-        let losses = groups_losses[i];
-        let weights = groups_weights[i];
-        let x_bar = group_weighted_means[i];
-        for (&x, &p) in losses.iter().zip(weights.iter()) {
-            let diff = x - x_bar;
-            s2_num += p * diff * diff;
+    // Center nearby rates before averaging. A large common level can otherwise
+    // round away half a spacing and double the measured process variance.
+    let origin = if low > high * 0.5 || high < low * 0.5 {
+        low.midpoint(high)
+    } else {
+        0.0
+    };
+    // Only change loss units when a squared residual or its sum risks going
+    // out of range. Keep ordinary fits in their original units.
+    let max_rate = low.abs().max(high.abs());
+    let max_safe = (f64::MAX / (df as f64 + n_groups as f64)).sqrt() * 0.5;
+    let unit = if max_rate > 0.0 && !(f64::MIN_POSITIVE.sqrt()..=max_safe).contains(&max_rate) {
+        max_rate
+    } else {
+        1.0
+    };
+    let centered = |x: f64| (x - origin) / unit;
+
+    // Scale all exposures together. EPV and K have exposure units, VHM and Z do not.
+    let mut summaries = Vec::with_capacity(n_groups);
+    let mut within = 0.0;
+    for (losses, weights) in groups {
+        let mut weight = 0.0;
+        let mut weighted = 0.0;
+        for (&x, &w) in losses.iter().zip(weights) {
+            let p = w / scale;
+            if p == 0.0 {
+                return Err(PricingError::OutOfBounds("exposure ratio underflow"));
+            }
+            weight += p;
+            weighted += p * centered(x);
+        }
+        let mean = weighted / weight;
+        summaries.push((weight, mean));
+        for (&x, &w) in losses.iter().zip(weights) {
+            let residual = centered(x) - mean;
+            within += (w / scale) * residual * residual;
         }
     }
-    let df_epv = total_periods - n_groups;
-    let epv = (s2_num / df_epv as f64).max(0.0);
-
-    // 2. Collective Exposure-Weighted Mean and Variance of Hypothetical Means (a = VHM):
-    let total_weight: f64 = group_total_weights.iter().sum();
-    let mu_exposure_weighted: f64 = group_weighted_means
+    let process = within / df as f64;
+    let epv = process * unit * scale * unit;
+    let weights = summaries.iter().map(|&(w, _)| w);
+    let total = weights.clone().sum::<f64>();
+    let collective = summaries.iter().map(|&(w, x)| w * x).sum::<f64>() / total;
+    let c: f64 = exposure_contrasts(weights, total).sum();
+    let between = summaries
         .iter()
-        .zip(group_total_weights.iter())
-        .map(|(&m, &w)| m * w)
-        .sum::<f64>()
-        / total_weight;
-
-    let c: f64 = exposure_contrasts(group_total_weights.iter().copied(), total_weight).sum();
-    if !c.is_finite() || c <= 0.0 {
+        .map(|&(w, x)| {
+            let diff = x - collective;
+            w * diff * diff
+        })
+        .sum::<f64>();
+    let raw_vhm = (between - (n_groups - 1) as f64 * process) / c;
+    let vhm = raw_vhm.max(0.0) * unit * unit;
+    if c <= 0.0
+        || !raw_vhm.is_finite()
+        || !epv.is_finite()
+        || !vhm.is_finite()
+        || (raw_vhm > 0.0 && vhm == 0.0)
+        || (process > 0.0 && epv == 0.0)
+    {
         return Err(PricingError::OutOfBounds(
-            "Bühlmann-Straub exposure normalizer is out of range",
+            "Bühlmann-Straub variance outside floating-point range",
         ));
     }
-
-    // Unbiased estimator of VHM:
-    // a = (1 / c) * [ sum_i P_i * (X_bar_i - mu)^2 - (n_groups - 1) * s^2 ]
-    let mut vhm_num = 0.0;
-    for i in 0..n_groups {
-        let p_i = group_total_weights[i];
-        let diff = group_weighted_means[i] - mu_exposure_weighted;
-        vhm_num += p_i * diff * diff;
-    }
-    let vhm = ((vhm_num - ((n_groups - 1) as f64) * epv) / c).max(0.0);
-
-    // 3. Credibility K and Z_i
-    let k = if vhm > 0.0 { epv / vhm } else { f64::INFINITY };
-
     let mut credibilities = vec![0.0; n_groups];
-    let mut blended_estimates = vec![0.0; n_groups];
-
-    let mu = if vhm > 0.0 {
+    let (k, mean) = if vhm == 0.0 {
+        (f64::INFINITY, collective)
+    } else {
+        let scaled_k = process / raw_vhm;
+        let k = scaled_k * scale;
+        if !k.is_finite() || (process > 0.0 && k == 0.0) {
+            return Err(PricingError::OutOfBounds(
+                "Bühlmann-Straub K outside floating-point range",
+            ));
+        }
         let mut sum_z = 0.0;
         let mut sum_zx = 0.0;
-        for i in 0..n_groups {
-            let p_i = group_total_weights[i];
-            let z_i = if k == 0.0 { 1.0 } else { p_i / (p_i + k) };
-            credibilities[i] = z_i;
-            sum_z += z_i;
-            sum_zx += z_i * group_weighted_means[i];
+        for (z, &(w, x)) in credibilities.iter_mut().zip(&summaries) {
+            *z = w / (w + scaled_k);
+            sum_z += *z;
+            sum_zx += *z * x;
         }
-        if sum_z > 0.0 {
-            sum_zx / sum_z
-        } else {
-            mu_exposure_weighted
-        }
-    } else {
-        mu_exposure_weighted
+        (k, sum_zx / sum_z)
     };
-
-    for i in 0..n_groups {
-        let z_i = credibilities[i];
-        blended_estimates[i] = z_i * group_weighted_means[i] + (1.0 - z_i) * mu;
+    let mu = origin + unit * mean;
+    let blended_estimates: Vec<_> = summaries
+        .iter()
+        .zip(&credibilities)
+        .map(|(&(_, x), &z)| origin + unit * (z * x + (1.0 - z) * mean))
+        .collect();
+    if !mu.is_finite() || blended_estimates.iter().any(|x| !x.is_finite()) {
+        return Err(PricingError::OutOfBounds(
+            "Bühlmann-Straub estimate outside floating-point range",
+        ));
     }
 
     Ok(BuhlmannStraubResult {
