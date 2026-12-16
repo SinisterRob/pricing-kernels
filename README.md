@@ -10,7 +10,7 @@
 
 Every method is implemented from peer-reviewed actuarial literature ([`docs/SOURCES.md`](https://github.com/SinisterRob/pricing-kernels/blob/main/docs/SOURCES.md)) and verified against published CAS Exam 5 and Exam 8 benchmark problems ([`tests/source_benchmarks.rs`](https://github.com/SinisterRob/pricing-kernels/blob/main/tests/source_benchmarks.rs)). The crate depends only on [`actuarial-core`](https://crates.io/crates/actuarial-core) and `serde`, forbids `unsafe` code in default builds, carries no external BLAS or LAPACK dependencies, and compiles cleanly to `wasm32-unknown-unknown` (`--features wasm`).
 
-`pricing-kernels` is part of the standalone actuarial kernel family alongside [`reserving-kernels`](https://github.com/SinisterRob/reserving-kernels), [`reinsurance-kernels`](https://github.com/SinisterRob/reinsurance-kernels), and [`esg-kernels`](https://github.com/SinisterRob/esg-kernels), composed by [`lossflow`](https://github.com/SinisterRob/lossflow).
+For loss development and reserve uncertainty, see [reserving-kernels](https://github.com/SinisterRob/reserving-kernels). Both libraries use [actuarial-core](https://github.com/SinisterRob/actuarial-core) for shared numerical routines.
 
 ## API Stability
 
